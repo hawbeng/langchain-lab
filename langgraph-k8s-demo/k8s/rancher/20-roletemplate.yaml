@@ -1,0 +1,29 @@
+# Rancher cluster role for the AI-ops agent's DOWNSTREAM identity (a dedicated Rancher user whose
+# API token the agent uses through Rancher's proxy). Bind that user to each cluster it may inspect:
+#   Cluster Management -> <cluster> -> Members -> Add -> user "aiops-responder", role "AIOps Responder"
+# Read pods/logs/events/nodes/workloads; patch workloads only for approval-gated rollout restarts
+# (policy additionally refuses kube-*, cattle-*, fleet-*, harvester-*, longhorn-system). No secrets.
+apiVersion: management.cattle.io/v3
+kind: RoleTemplate
+metadata:
+  name: aiops-responder
+displayName: AIOps Responder
+description: AI-ops agent - read workloads, pods, logs, events; rollout-restart workloads (approval-gated)
+context: cluster
+builtin: false
+external: false
+hidden: false
+locked: false
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["patch"]

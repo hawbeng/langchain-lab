@@ -1,0 +1,115 @@
+"""Deterministic detectors for the AI-ops monitor: cheap, no LLM, run every sweep.
+
+Each returns findings: {fingerprint, kind, severity, cluster, title, evidence}. The fingerprint is
+stable for "the same problem", so the store can dedupe across sweeps and auto-resolve when a
+finding disappears. The LLM is only used afterwards, to triage NEW incidents.
+"""
+import datetime as dt
+import logging
+
+from app import downstream_tools as ds
+from app.rancher_tools import FLEET, MGMT, SYSTEM_NAMESPACES, _clients, _cond, _fleet_last_seen, _list, _name, _stale
+
+log = logging.getLogger("aiops.checks")
+RESTART_WINDOW = dt.timedelta(minutes=15)
+
+
+def _f(fingerprint, kind, severity, title, cluster=None, **evidence):
+    return {"fingerprint": fingerprint, "kind": kind, "severity": severity, "cluster": cluster,
+            "title": title, "evidence": evidence}
+
+
+def rancher_findings():
+    out = []
+    clusters = _list(MGMT, "clusters")
+    seen = _fleet_last_seen()
+    connected = {}  # id -> display name
+    for c in clusters:
+        cid, name = c["metadata"]["name"], _name(c)
+        ready, conn = _cond(c, "Ready"), _cond(c, "Connected")
+        if ready.get("status") != "True" or conn.get("status") != "True":
+            out.append(_f(f"cluster_unhealthy:{cid}", "cluster_unhealthy", "critical",
+                          f"{name} is not ready: {ready.get('reason') or 'unknown'} - {ready.get('message') or 'no message'}",
+                          cluster=name, cluster_id=cid, ready=ready, connected=conn,
+                          provider=c.get("status", {}).get("provider")))
+            continue  # everything else about a down cluster is a symptom of this incident
+        connected[cid] = name
+        if cid in seen and _stale(seen[cid]):
+            out.append(_f(f"fleet_agent_stale:{cid}", "fleet_agent_stale", "warning",
+                          f"Fleet agent on {name} last checked in at {seen[cid]} (stale)",
+                          cluster=name, cluster_id=cid, last_seen=seen[cid]))
+        for n in _list(MGMT, "nodes", namespace=cid):
+            conds = {x["type"]: x["status"] for x in
+                     (n.get("status", {}).get("internalNodeStatus", {}) or {}).get("conditions", []) or []}
+            if conds and conds.get("Ready") != "True":
+                node = n.get("status", {}).get("nodeName") or n["metadata"]["name"]
+                out.append(_f(f"node_not_ready:{cid}:{node}", "node_not_ready", "critical",
+                              f"Node {node} on {name} is not Ready", cluster=name, cluster_id=cid, node=node,
+                              conditions=conds))
+    for g in _list(FLEET, "gitrepos"):
+        bad = [x for x in g.get("status", {}).get("conditions", []) or []
+               if (x.get("type") == "Ready" and x.get("status") != "True")
+               or (x.get("type") == "Stalled" and x.get("status") == "True")]
+        if bad:
+            ref = f"{g['metadata']['namespace']}/{g['metadata']['name']}"
+            out.append(_f(f"gitrepo_failing:{ref}", "gitrepo_failing", "warning", f"Fleet GitRepo {ref} is not ready",
+                          gitrepo=ref, conditions=bad))
+    for b in _list(FLEET, "bundles"):
+        rc = b.get("status", {}).get("display", {}).get("readyClusters", "")
+        if "/" in rc and rc.split("/")[0] != rc.split("/")[1]:
+            ref = f"{b['metadata']['namespace']}/{b['metadata']['name']}"
+            out.append(_f(f"bundle_not_ready:{ref}", "bundle_not_ready", "warning",
+                          f"Fleet bundle {ref} ready on {rc} clusters", bundle=ref, ready=rc))
+    out += _system_pod_findings()
+    return out, connected
+
+
+def _system_pod_findings():
+    core, _ = _clients()
+    now = dt.datetime.now(dt.timezone.utc)
+    out = []
+    for ns in SYSTEM_NAMESPACES:
+        for p in core.list_namespaced_pod(ns).items:
+            app = (p.metadata.labels or {}).get("app") or p.metadata.name.rsplit("-", 2)[0]
+            cs = p.status.container_statuses or []
+            if p.status.phase not in ("Running", "Succeeded") or (cs and not all(x.ready for x in cs)):
+                out.append(_f(f"system_pod_unhealthy:{ns}/{app}", "system_pod_unhealthy", "critical",
+                              f"Rancher component {ns}/{app} is not healthy ({p.status.phase})",
+                              cluster="local", pod=p.metadata.name, phase=p.status.phase))
+                continue
+            recent = [x.last_state.terminated for x in cs if x.last_state and x.last_state.terminated
+                      and x.last_state.terminated.finished_at and now - x.last_state.terminated.finished_at < RESTART_WINDOW]
+            if recent:
+                t = recent[0]
+                out.append(_f(f"system_pod_restarting:{ns}/{app}", "system_pod_restarting", "warning",
+                              f"Rancher component {ns}/{app} restarted recently ({t.reason}, exit {t.exit_code})",
+                              cluster="local", pod=p.metadata.name, reason=t.reason, exit_code=t.exit_code,
+                              finished_at=t.finished_at.isoformat(),
+                              restarts=sum(x.restart_count for x in cs)))
+    return out
+
+
+def downstream_findings(connected):
+    """Problem pods inside each connected cluster (id -> name), grouped per owning workload."""
+    if not ds.configured():
+        return []
+    out = []
+    for cid, cname in sorted(connected.items()):
+        try:
+            pods = ds.problem_pods(cid)
+        except Exception as e:  # noqa: BLE001 - one unreachable cluster must not stop the sweep
+            log.warning("downstream scan of %s failed: %s", cid, e)
+            continue
+        by_owner = {}
+        for p in pods:
+            by_owner.setdefault((p["namespace"], p["owner"]), []).append(p)
+        for (ns, owner), ps in by_owner.items():
+            out.append(_f(f"workload_unhealthy:{cid}:{ns}/{owner}", "workload_unhealthy", "warning",
+                          f"{owner} in {ns} on {cname}: {ps[0]['reason']} ({len(ps)} pod(s), {ps[0]['restarts']} restarts)",
+                          cluster=cname, cluster_id=cid, namespace=ns, owner=owner, pods=ps[:5]))
+    return out
+
+
+def run_all():
+    findings, connected = rancher_findings()
+    return findings + downstream_findings(connected)
