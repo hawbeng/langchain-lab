@@ -1,0 +1,48 @@
+# Checkpointer database. Single-replica StatefulSet on the default StorageClass
+# (harvester-longhorn / longhorn). Lab only - production would be CloudNativePG (HA,
+# PITR backups to S3) or a managed Postgres.
+# Password comes from Secret "agent-db" (created by scripts/deploy.sh, never committed).
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-db
+  namespace: agent-demo
+spec:
+  selector: {app: agent-db}
+  ports: [{port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agent-db
+  namespace: agent-demo
+spec:
+  serviceName: agent-db
+  replicas: 1
+  selector: {matchLabels: {app: agent-db}}
+  template:
+    metadata: {labels: {app: agent-db}}
+    spec:
+      securityContext: {fsGroup: 999}
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - {name: POSTGRES_DB, value: agent}
+            - {name: POSTGRES_USER, value: agent}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: agent-db, key: password}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{containerPort: 5432}]
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "agent", "-d", "agent"]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: {requests: {storage: 2Gi}}

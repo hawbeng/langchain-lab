@@ -1,0 +1,68 @@
+# The agent. Tonight's lab shortcut: code is mounted from a ConfigMap (built by
+# scripts/deploy.sh from ./app) and dependencies are pip-installed by an initContainer,
+# so no image registry is needed. For production use the Dockerfile + Harbor.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-ops-agent
+  namespace: agent-demo
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: cluster-ops-agent}}
+  template:
+    metadata: {labels: {app: cluster-ops-agent}}
+    spec:
+      serviceAccountName: cluster-ops-agent
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      initContainers:
+        - name: deps
+          image: python:3.12-slim
+          command: ["pip", "install", "--no-cache-dir", "--target", "/deps", "-r", "/src/requirements.txt"]
+          env: [{name: HOME, value: /tmp}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          volumeMounts:
+            - {name: deps, mountPath: /deps}
+            - {name: reqs, mountPath: /src/requirements.txt, subPath: requirements.txt}
+      containers:
+        - name: agent
+          image: python:3.12-slim
+          workingDir: /src
+          command: ["python", "-m", "uvicorn", "app.server:app", "--host", "0.0.0.0", "--port", "8000"]
+          env:
+            - {name: PYTHONPATH, value: /deps:/src}
+            - {name: HOME, value: /tmp}
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: agent-db, key: password}}
+            - {name: DATABASE_URL, value: "postgresql://agent:$(DB_PASSWORD)@agent-db:5432/agent"}
+          envFrom:
+            - secretRef: {name: agent-llm}   # MODEL, *_API_KEY, LANGSMITH_* (see deploy.sh)
+          ports: [{containerPort: 8000}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8000}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: deps, mountPath: /deps, readOnly: true}
+            - {name: code, mountPath: /src/app, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: deps, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: code, configMap: {name: agent-code}}
+        - {name: reqs, configMap: {name: agent-reqs}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cluster-ops-agent
+  namespace: agent-demo
+spec:
+  selector: {app: cluster-ops-agent}
+  ports: [{port: 80, targetPort: 8000}]

@@ -1,0 +1,8 @@
+# secrets: never commit
+.env
+.env.mac
+.env.mac.test
+# python
+__pycache__/
+*.pyc
+.venv/

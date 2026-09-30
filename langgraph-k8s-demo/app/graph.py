@@ -1,0 +1,85 @@
+r"""Cluster-ops agent built as an explicit LangGraph StateGraph.
+
+    START -> agent --(tool calls?)--> tools -> agent ... -> END
+                                   \-> END
+
+- agent: LLM with tools bound
+- tools: executes tool calls; if any call is a WRITE tool, it first pauses the graph
+  with interrupt() and waits for a human decision (resumed via Command(resume=...)).
+- State is persisted by whatever checkpointer is passed in (Postgres in-cluster),
+  so a paused approval survives a pod restart.
+"""
+import os
+
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import SystemMessage, ToolMessage
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.types import interrupt
+
+from app.k8s_tools import ALL_TOOLS, WRITE_TOOLS
+
+SYSTEM = (
+    "You are a Kubernetes operations assistant for a SUSE Rancher / RKE2 lab. "
+    "Use tools to inspect the cluster before answering; never guess resource names. "
+    "When a pod is failing, read its logs to find the root cause before recommending a fix. "
+    "Only restart a deployment when the user asks for it or the evidence clearly calls for it. "
+    "Write tools are approval-gated by the system: calling one automatically pauses for a human to "
+    "approve or reject it, so never ask for confirmation in text - call the tool. "
+    "If the user asks for a restart but the evidence shows it will not fix the problem "
+    "(e.g. missing configuration), still call the tool, and after it runs say plainly that the "
+    "restart won't fix the root cause and what will. Keep answers short and cite what the tools returned."
+)
+
+# Model-specific additions, e.g. "/no_think" to turn off Qwen3 thinking mode on local models.
+SYSTEM_EXTRA = os.environ.get("SYSTEM_PROMPT_EXTRA", "")
+
+TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
+WRITE_NAMES = {t.name for t in WRITE_TOOLS}
+
+
+def default_model():
+    # e.g. MODEL="google_genai:gemini-2.5-flash", "anthropic:claude-sonnet-4-5" or "openai:gpt-4.1-mini".
+    # For a self-hosted vLLM endpoint: MODEL="openai:<served-model-name>" + OPENAI_BASE_URL.
+    return init_chat_model(os.environ.get("MODEL", "google_genai:gemini-2.5-flash"), temperature=0)
+
+
+def build_graph(checkpointer=None, model=None):
+    llm = (model or default_model()).bind_tools(ALL_TOOLS)
+
+    def agent(state: MessagesState):
+        return {"messages": [llm.invoke([SystemMessage(f"{SYSTEM} {SYSTEM_EXTRA}".strip()), *state["messages"]])]}
+
+    def tools(state: MessagesState):
+        calls = state["messages"][-1].tool_calls
+        writes = [c for c in calls if c["name"] in WRITE_NAMES]
+        approved = True
+        if writes:
+            # Pause here. Nothing has executed yet, so re-running this node on resume is safe.
+            decision = interrupt({
+                "question": "Approve these write actions?",
+                "actions": [{"tool": c["name"], "args": c["args"]} for c in writes],
+            })
+            approved = bool(decision.get("approve")) if isinstance(decision, dict) else bool(decision)
+
+        out = []
+        for c in calls:
+            if c["name"] in WRITE_NAMES and not approved:
+                result = "REJECTED by human reviewer. Do not retry; explain what you would have done."
+            else:
+                try:
+                    result = TOOLS_BY_NAME[c["name"]].invoke(c["args"])
+                except Exception as e:  # surface tool errors to the model instead of crashing the run
+                    result = f"ERROR: {type(e).__name__}: {e}"
+            out.append(ToolMessage(content=str(result), tool_call_id=c["id"], name=c["name"]))
+        return {"messages": out}
+
+    def route(state: MessagesState):
+        return "tools" if state["messages"][-1].tool_calls else END
+
+    g = StateGraph(MessagesState)
+    g.add_node("agent", agent)
+    g.add_node("tools", tools)
+    g.add_edge(START, "agent")
+    g.add_conditional_edges("agent", route, ["tools", END])
+    g.add_edge("tools", "agent")
+    return g.compile(checkpointer=checkpointer)

@@ -1,0 +1,16 @@
+# Adds one egress path for the agent: LiteLLM in namespace llm on 4000.
+# NetworkPolicies are additive, so this sits alongside k8s/40-networkpolicy.yaml unchanged.
+# The agent never talks to Ollama (or any model API) directly - only to the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-to-llm-gateway
+  namespace: agent-demo
+spec:
+  podSelector: {matchLabels: {app: cluster-ops-agent}}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: llm}}
+          podSelector: {matchLabels: {app: litellm}}
+      ports: [{port: 4000}]

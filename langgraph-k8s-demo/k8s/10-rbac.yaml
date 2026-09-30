@@ -1,0 +1,51 @@
+# Least privilege for the agent's ServiceAccount:
+#  - cluster-wide: read nodes only
+#  - namespace "demo": read pods/events/logs, patch deployments (the one write tool)
+#  - anything else (e.g. kube-system, secrets) is forbidden -> the agent sees a 403 and reports it
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-ops-agent
+  namespace: agent-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-ops-agent-nodes-read
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-ops-agent-nodes-read
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-ops-agent-nodes-read}
+subjects:
+  - {kind: ServiceAccount, name: cluster-ops-agent, namespace: agent-demo}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cluster-ops-agent
+  namespace: demo
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]          # get_pod_logs; granted per-namespace, deliberately not cluster-wide
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cluster-ops-agent
+  namespace: demo
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cluster-ops-agent}
+subjects:
+  - {kind: ServiceAccount, name: cluster-ops-agent, namespace: agent-demo}
