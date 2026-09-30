@@ -18,6 +18,8 @@ approval gating.
 | Path | What it is |
 |---|---|
 | `app/graph.py` | Explicit `StateGraph`: agent node, tools node with `interrupt()` on write tools |
+| `app/toolsets.py` | Picks tools via `TOOLSETS` (`k8s` default, `rancher`); same graph for both |
+| `app/rancher_tools.py` | Rancher Manager AI-ops tools (see below) |
 | `app/k8s_tools.py` | `list_nodes`, `list_pods`, `get_warning_events`, `get_pod_logs` (read, secrets redacted) · `restart_deployment` (write) |
 | `app/server.py` | FastAPI: `/chat`, `/resume`, `/threads/{id}`, `PostgresSaver` with a connection pool |
 | `k8s/` | Namespaces + demo workloads (one deliberately crash-looping), RBAC, Postgres, agent, NetworkPolicies |
@@ -63,6 +65,43 @@ and add an egress rule to that service in `k8s/40-networkpolicy.yaml`.
 Tear down: `kubectl delete ns agent-demo demo && kubectl delete clusterrole,clusterrolebinding cluster-ops-agent-nodes-read`
 
 ---
+
+## Rancher Manager AI ops (TOOLSETS=rancher)
+
+The same graph, deployed into Rancher's **local** cluster with a different toolset, becomes a
+fleet-wide operations assistant. Rancher stores every downstream cluster's state as Kubernetes
+resources there, so the agent sees the whole estate with **no Rancher user token and no secrets**.
+
+| Tool | Reads | Answers |
+|---|---|---|
+| `list_managed_clusters` | `clusters.management.cattle.io` + Fleet agents | Which clusters are unhealthy, capacity, stale Fleet agents |
+| `get_cluster_details` | management + provisioning conditions | *Why* a cluster is down, since when |
+| `list_cluster_nodes` | `nodes.management.cattle.io` | Node roles/readiness (last-known if disconnected) |
+| `get_fleet_status` | GitRepos, bundles, Fleet clusters | GitOps health; flags STALE agents whose "ready" can't be trusted |
+| `rancher_system_health` | server-version, `cattle-*` pods | Is Rancher itself healthy; restart reasons |
+| `search_rancher_logs` | Rancher server logs | Evidence; repeats collapsed (9k lines -> 3), secrets redacted |
+| `fleet_force_redeploy` **(write)** | patch GitRepo `forceSyncGeneration` | Approval-gated re-sync |
+
+```bash
+export KUBECONFIG=~/.kube/rancher-local.yaml     # Rancher "local" cluster kubeconfig
+./scripts/deploy-rancher.sh                      # ns rancher-aiops, least-privilege RBAC, Postgres, agent
+./scripts/demo-rancher.sh                        # 7 steps: fleet health -> root cause -> stale GitOps -> ...
+EVAL_SUITE=rancher AGENT_URL=http://127.0.0.1:8001 python evals/run_eval.py   # with port-forward 8001
+```
+
+RBAC (`k8s/rancher/10-rbac.yaml`), verified from inside the pod with its own token: allowed to read
+Rancher/Fleet objects, the `server-version` setting only, `cattle-*` pods, Rancher logs, and patch
+GitRepos in `fleet-*`; **denied** secrets, Rancher tokens/users, cluster registration tokens, other
+settings, `kube-system`, and any delete/create.
+
+> Through Rancher's `/k8s/clusters/local` proxy, `kubectl auth can-i --as=system:serviceaccount:...`
+> reports **your** permissions, not the ServiceAccount's. Test from inside the pod instead.
+
+Production notes: run it on a dedicated ops cluster rather than Rancher's local cluster; per-cluster
+drill-down (workloads inside a downstream cluster) would add a scoped identity per cluster, e.g. one
+agent per cluster behind a supervisor.
+Tear down (RoleBindings in `cattle-*`/`fleet-*` go with `kubectl delete -f`):
+`kubectl delete -f k8s/rancher/10-rbac.yaml` (also removes the namespace, Postgres and agent).
 
 ## Mac overlay: local model on Apple Silicon (k3s + Ollama + LiteLLM)
 
