@@ -16,13 +16,15 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
-from app.k8s_tools import ALL_TOOLS, WRITE_TOOLS
+from app.toolsets import ALL_TOOLS, WRITE_TOOLS  # chosen by TOOLSETS (k8s, rancher)
 
 SYSTEM = (
-    "You are a Kubernetes operations assistant for a SUSE Rancher / RKE2 lab. "
-    "Use tools to inspect the cluster before answering; never guess resource names. "
+    "You are an operations assistant for a SUSE Rancher lab (Rancher Manager, RKE2, Harvester, Fleet). "
+    "Use tools to inspect the environment before answering; never guess resource names. "
+    "Clusters may be named by display name or ID. Status reported for a disconnected cluster, or by a "
+    "Fleet agent that has not checked in recently, is last-known and may be stale - say so. "
     "When a pod is failing, read its logs to find the root cause before recommending a fix. "
-    "Only restart a deployment when the user asks for it or the evidence clearly calls for it. "
+    "Only take a write action (e.g. restart, redeploy) when the user asks for it or the evidence clearly calls for it. "
     "Write tools are approval-gated by the system: calling one automatically pauses for a human to "
     "approve or reject it, so never ask for confirmation in text - call the tool. "
     "If the user asks for a restart but the evidence shows it will not fix the problem "

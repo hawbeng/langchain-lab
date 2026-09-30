@@ -1,0 +1,110 @@
+# Rancher AI-ops agent: runs in Rancher's local cluster, namespace rancher-aiops.
+# Least privilege - it can read Rancher's view of the fleet, never credentials:
+#   cluster-wide  read  management clusters/nodes, provisioning clusters, Fleet gitrepos/bundles/clusters
+#                 get   the single "server-version" setting (resourceNames), nothing else in settings
+#   system ns     read  pods in cattle-system, cattle-fleet-system, cattle-fleet-local-system
+#   cattle-system get   pods/log  (search_rancher_logs; logs are redacted in the tool)
+#   fleet-* ns    patch gitrepos  (fleet_force_redeploy - the one write tool, approval-gated)
+# Not granted: secrets, tokens, users, cloud credentials, cluster registration tokens, or any
+# create/delete. A Rancher admin kubeconfig is only used by the human running deploy-rancher.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rancher-aiops
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-ops-agent
+  namespace: rancher-aiops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rancher-aiops-read
+rules:
+  - apiGroups: ["management.cattle.io"]
+    resources: ["clusters", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["management.cattle.io"]
+    resources: ["settings"]
+    resourceNames: ["server-version"]
+    verbs: ["get"]
+  - apiGroups: ["provisioning.cattle.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list"]
+  - apiGroups: ["fleet.cattle.io"]
+    resources: ["gitrepos", "bundles", "clusters"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rancher-aiops-read
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-read}
+subjects:
+  - {kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}
+---
+# Reusable rules, granted per namespace by the RoleBindings below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rancher-aiops-pods-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rancher-aiops-logs-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rancher-aiops-fleet-redeploy
+rules:
+  - apiGroups: ["fleet.cattle.io"]
+    resources: ["gitrepos"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-pods-read, namespace: cattle-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-pods-read}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-pods-read, namespace: cattle-fleet-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-pods-read}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-pods-read, namespace: cattle-fleet-local-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-pods-read}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-logs-read, namespace: cattle-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-logs-read}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-fleet-redeploy, namespace: fleet-local}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-fleet-redeploy}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-fleet-redeploy, namespace: fleet-default}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-fleet-redeploy}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]

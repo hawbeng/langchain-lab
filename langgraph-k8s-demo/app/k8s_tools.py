@@ -87,7 +87,8 @@ def get_pod_logs(namespace: str, pod: str, tail_lines: int = 50) -> str:
     out = []
     for previous in (True, False):  # crashed container first, then the current one
         try:
-            text = core.read_namespaced_pod_log(pod, namespace, tail_lines=tail_lines, previous=previous)
+            text = core.read_namespaced_pod_log(pod, namespace, tail_lines=tail_lines, previous=previous,
+                                                _preload_content=False).data.decode("utf-8", "replace")
         except ApiException as e:
             if e.status == 403:
                 raise  # RBAC boundary: surface it to the model as-is
