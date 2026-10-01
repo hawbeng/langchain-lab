@@ -1,6 +1,6 @@
 # Production path: build once, push to Harbor, set image in k8s/30-agent.yaml
 # (then drop the initContainer and the agent-code/agent-reqs ConfigMaps).
-FROM python:3.12-slim
+FROM python:3.14-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /src
 COPY requirements.txt .
