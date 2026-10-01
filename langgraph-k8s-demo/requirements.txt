@@ -1,5 +1,5 @@
 langgraph>=1.2.12,<2
-langchain>=1.4.2,<2
+langchain>=1.4.3,<2
 langchain-openai>=1.6.6
 langchain-anthropic>=1.7.4
 langchain-google-genai>=4.4.0
