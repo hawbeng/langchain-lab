@@ -1,0 +1,43 @@
+# Input for scripts/render_fleet.py -> fleet/<bundle>/manifests.yaml (generated, committed, CI-checked).
+# Non-secret settings live here (in Git, reviewed via PR). Secrets (LLM/LangSmith keys, dashboard token,
+# Rancher token, DB password, AppCo credentials) stay in cluster Secrets created by
+# scripts/bootstrap-fleet-secrets.sh and are referenced, never rendered.
+bundles:
+  aiops-pilot:                     # Rancher local cluster (GitRepo in workspace fleet-local)
+    namespace: rancher-aiops
+    sources:
+      - k8s/rancher/10-rbac.yaml
+      - k8s/rancher/20-roletemplate.yaml
+      - k8s/rancher/30-mcp-networkpolicy.yaml
+      - k8s/20-postgres.yaml
+      - k8s/40-networkpolicy.yaml
+      - k8s/30-agent.yaml
+    config:
+      MODEL: google_genai:gemini-3.8-flash
+      TOOLSETS: rancher,appco          # add ",downstream,rancher_mcp" once the aiops-responder token exists
+      AIOPS_MONITOR: "1"
+      AIOPS_MODE: propose              # kill switch: observe
+      AIOPS_SWEEP_SECONDS: "300"
+      LANGSMITH_TRACING: "true"
+      LANGSMITH_PROJECT: rancher-aiops
+      LANGSMITH_ENDPOINT: https://apac.api.smith.langchain.com
+      RANCHER_URL: https://rancher.hb.lab
+  demo:                            # harvester-01 (GitRepo in workspace fleet-default)
+    namespace: agent-demo
+    sources:
+      - k8s/00-namespaces-and-demo-workloads.yaml
+      - k8s/10-rbac.yaml
+      - k8s/20-postgres.yaml
+      - k8s/40-networkpolicy.yaml
+      - k8s/30-agent.yaml
+    exclude: [Deployment/demo/payments-api]   # lives in demo-faults
+    config:
+      MODEL: google_genai:gemini-3.8-flash
+      TOOLSETS: k8s
+      LANGSMITH_TRACING: "true"
+      LANGSMITH_PROJECT: k8s-agent-demo
+      LANGSMITH_ENDPOINT: https://apac.api.smith.langchain.com
+  demo-faults:                     # the deliberately crash-looping workload the demo diagnoses (same GitRepo)
+    namespace: demo
+    sources: [k8s/00-namespaces-and-demo-workloads.yaml]
+    include: [Deployment/demo/payments-api]
