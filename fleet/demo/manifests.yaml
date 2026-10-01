@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 9fff5422b2959d63
+        aiops/checksum: a29e0605d905d454
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -510,9 +510,11 @@ data:
         out = []
         for ns in SYSTEM_NAMESPACES:
             for p in core.list_namespaced_pod(ns).items:
+                if p.status.phase == "Succeeded":  # completed jobs (e.g. Rancher helm-operation-*) are healthy, not "unready"
+                    continue
                 app = (p.metadata.labels or {}).get("app") or p.metadata.name.rsplit("-", 2)[0]
                 cs = p.status.container_statuses or []
-                if p.status.phase not in ("Running", "Succeeded") or (cs and not all(x.ready for x in cs)):
+                if p.status.phase != "Running" or (cs and not all(x.ready for x in cs)):
                     out.append(_f(f"system_pod_unhealthy:{ns}/{app}", "system_pod_unhealthy", "critical",
                                   f"Rancher component {ns}/{app} is not healthy ({p.status.phase})",
                                   cluster="local", pod=p.metadata.name, phase=p.status.phase))
