@@ -22,6 +22,9 @@ import os
 import pathlib
 from contextlib import asynccontextmanager
 
+# Configure logging before app modules import: toolsets load (and log MCP status) at import time.
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -32,10 +35,11 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel
 
 from app import monitor, policy, store
-from app.graph import WRITE_NAMES, build_graph
+from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("aiops.server")
+# Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
+logging.getLogger("langchain_google_genai._function_utils").setLevel(logging.ERROR)
 DB_URI = os.environ["DATABASE_URL"]  # postgresql://user:pass@host:5432/db
 MONITOR = os.environ.get("AIOPS_MONITOR") == "1"
 TOOLSETS = os.environ.get("TOOLSETS", "k8s")
@@ -62,7 +66,7 @@ async def lifespan(_app):
     store.configure(pool)  # incident/audit tables (idempotent)
     state.update(pool=pool, graph=build_graph(checkpointer=saver))
     task = asyncio.create_task(_monitor_loop()) if MONITOR else None
-    log.info("started: toolsets=%s mode=%s monitor=%s", TOOLSETS, policy.MODE, MONITOR)
+    log.info("started: toolsets=%s mode=%s monitor=%s tools=%d", TOOLSETS, policy.MODE, MONITOR, len(ACTIVE_TOOLS))
     yield
     if task:
         task.cancel()
@@ -184,6 +188,7 @@ def api_status():
     return {"mode": policy.MODE, "monitor": MONITOR, "toolsets": TOOLSETS,
             "sweep_seconds": monitor.SWEEP_SECONDS, "downstream": downstream_tools.configured(),
             "write_tools": sorted(WRITE_NAMES) if policy.MODE != "observe" else [],
+            "tools": sorted(t.name for t in ACTIVE_TOOLS),
             "cooldown_minutes": policy.COOLDOWN_MINUTES, "max_actions_per_hour": policy.MAX_ACTIONS_PER_HOUR,
             "last_sweep": store.last_sweep(), "pod": os.environ.get("HOSTNAME")}
 

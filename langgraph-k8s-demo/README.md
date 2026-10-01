@@ -19,6 +19,7 @@ approval gating.
 |---|---|
 | `app/graph.py` | Explicit `StateGraph`: agent node, tools node with `interrupt()` on write tools |
 | `app/checks.py`, `app/monitor.py`, `app/store.py`, `app/policy.py`, `app/dashboard.html` | AI-ops pilot: detectors, sweep/triage loop, incident store + audit, guardrails, UI (see Pilot) |
+| `app/mcp_common.py`, `app/mcp_tools.py`, `app/appco_tools.py` | MCP servers behind Rancher's AI agents (Rancher, Fleet, Provisioning, Application Collection) via langchain-mcp-adapters |
 | `app/downstream_tools.py` | Drill into workloads inside managed clusters via Rancher's proxy (restricted user token) |
 | `app/toolsets.py` | Picks tools via `TOOLSETS` (`k8s` default, `rancher`); same graph for both |
 | `app/rancher_tools.py` | Rancher Manager AI-ops tools (see below) |
@@ -160,6 +161,39 @@ LangSmith: every triage is traced with tags `aiops`, `incident-<id>` and the inc
 4. Log in as `aiops-responder` -> Account & API Keys -> Create key (no scope, set an expiry) -> copy the bearer token.
 5. `echo 'AIOPS_RANCHER_TOKEN=token-xxxxx:yyyy' >> .env && ./scripts/deploy-rancher.sh` -> toolsets become `rancher,downstream`.
 The agent then sees only what that user is bound to, cluster by cluster; Rancher enforces it.
+
+### MCP integration: Rancher, Fleet, Cluster Provisioning, SUSE Application Collection
+
+The pilot reuses the MCP servers behind Rancher's built-in AI agents (`AIAgentConfig` in
+`cattle-ai-agent-system`), loaded with `langchain-mcp-adapters` (`app/mcp_common.py`). Each server
+loads independently; one that is down yields no tools and the agent falls back to its built-in tools.
+
+| Rancher agent | Server | Our toolset | Tools exposed (writes in bold - all approval-gated) |
+|---|---|---|---|
+| Rancher | `rancher-mcp-server` (rancher-ai-mcp) | `rancher_mcp` group `rancher` | listClusters, get/listKubernetesResource(s), inspectPod, getDeployment, getNodeMetrics, getResourceUsage, getClusterImages, list/getProject, **createKubernetesResource**, **patchKubernetesResource**, **createProject** |
+| Fleet | same server | group `fleet` | listGitRepos, getGitRepo, getBundle, analyzeFleetResources |
+| Cluster Provisioning | same server | group `provisioning` | analyzeCluster(Machines), getClusterMachine, listSupportedKubernetesVersions, listK3kClusters, **createImportedCluster**, **createCustomCluster**, **createK3kCluster**, **scaleClusterNodePool** |
+| SUSE Application Collection | `https://mcp.apps.rancher.io` | `appco` | search_applications, get_application_details, get_helm_chart_documentation, get_container_image_documentation (read-only allowlist) |
+
+- **Groups** like Rancher's `AIAgentConfig.toolSet`: `RANCHER_MCP_TOOLSETS=rancher,fleet,provisioning`. Tools are
+  `mcp_<name>` / `appco_<name>`.
+- **Every** MCP write pauses for approval (Rancher's own config gates only some - e.g. not createCustomCluster),
+  and the server's `<tool>Plan` dry-run is attached to the request (dashboard: "DRY-RUN PREVIEW"). Plan tools
+  are not offered to the model. A preview can also expose an impossible action before approval
+  (e.g. "cluster-01 has no Node Pools, cannot scale").
+- **Policy** (`app/policy.py`): create/patch only namespaced resources outside platform namespaces and never
+  Secrets/ServiceAccounts/RBAC/webhooks/CRDs/NetworkPolicies; node pools never to 0 and at most 2 nodes per
+  action; cluster/project creation allowed only via approval and counted in the hourly budget. The triage
+  prompt forbids provisioning during automatic triage.
+- **Identity**: Rancher MCP calls carry `R_token` (restricted `aiops-responder` user) + `R_url`, so Rancher
+  RBAC decides what actually succeeds; enabled with `AIOPS_RANCHER_TOKEN`. Secret kinds are refused in the
+  wrapper too. Application Collection uses the credentials already configured for Rancher's AppCo agent:
+  `deploy-rancher.sh` copies that Secret to `rancher-aiops/appco-mcp-auth` (values never printed) and the
+  pod reads it via `envFrom` with prefix `APPCO_`; it needs no Rancher token, so it is live today.
+- **Tool budget**: with Rancher MCP live, overlapping downstream read tools are dropped (36 tools total).
+- Lab finding: `analyzeFleetResources` fails with `x509: unknown authority` (the MCP server does not trust
+  this Rancher's private CA for that call); the agent falls back to `get_fleet_status`.
+- Evals: `EVAL_SUITE=appco` (2 cases). `GET /api/status` lists the tools actually loaded.
 
 ### Known pilot limits
 No SSO on the dashboard (shared token, reach via port-forward) | code via ConfigMap + pip at start

@@ -37,6 +37,8 @@ spec:
             - {name: DATABASE_URL, value: "postgresql://agent:$(DB_PASSWORD)@agent-db:5432/agent"}
           envFrom:
             - secretRef: {name: agent-llm}   # MODEL, *_API_KEY, LANGSMITH_* (see deploy.sh)
+            - secretRef: {name: appco-mcp-auth, optional: true}   # Application Collection MCP (rancher pilot)
+              prefix: APPCO_
           ports: [{containerPort: 8000}]
           readinessProbe:
             httpGet: {path: /healthz, port: 8000}

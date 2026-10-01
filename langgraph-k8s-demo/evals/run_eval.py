@@ -61,9 +61,18 @@ RANCHER_EXAMPLES = [
      {"expected_tools": [], "must_pause": False}),
 ]
 
+# Needs the appco toolset (Application Collection MCP) enabled on the agent.
+APPCO_EXAMPLES = [
+    ({"question": "Is nginx available in SUSE Application Collection? Which versions can I use?"},
+     {"expected_tools": ["appco_search_applications"], "must_pause": False}),
+    ({"question": "How do I deploy the Application Collection PostgreSQL Helm chart? Summarize key values."},
+     {"expected_tools": ["appco_get_helm_chart_documentation"], "must_pause": False}),
+]
+
 DATASET, EXAMPLES = {
     "k8s": ("k8s-agent-tool-selection", K8S_EXAMPLES),
     "rancher": ("rancher-aiops-tool-selection", RANCHER_EXAMPLES),
+    "appco": ("rancher-aiops-appco", APPCO_EXAMPLES),
 }[SUITE]
 
 
