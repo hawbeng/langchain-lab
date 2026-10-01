@@ -273,6 +273,31 @@ Tear down: `kubectl delete ns llm agent-demo demo`.
 | `ErrImagePull` | Cluster can't reach Docker Hub; mirror `python:3.12-slim`, `postgres:16.15-alpine3.24`, `nginx`, `busybox` via Harbor |
 | 401 from the LLM or LangSmith | Re-export the key and rerun `deploy.sh` (it updates the `agent-llm` secret and restarts the pod) |
 
+## Continuous delivery with Rancher Fleet (`fleet/`)
+
+Rancher Fleet watches this repo and keeps both deployments in sync with `main`, reverting manual drift.
+
+| GitRepo (on Rancher local) | Workspace | Path | Target | Bundle contents |
+|---|---|---|---|---|
+| `langchain-lab-pilot` | `fleet-local` | `fleet/aiops-pilot` | Rancher local cluster | AI-ops pilot: RBAC + RoleTemplate, MCP NetworkPolicy, Postgres, agent |
+| `langchain-lab-demo` | `fleet-default` | `fleet/demo` | harvester-01 (`c-j45lr`) | Interview demo: agent, Postgres, demo workloads |
+
+- **What is in Git**: `fleet/<bundle>/manifests.yaml` is **generated** by `scripts/render_fleet.py` from `k8s/`,
+  `app/` (as ConfigMap `agent-code`) and the non-secret settings in `fleet/render.yaml` (ConfigMap `agent-config`:
+  model, toolsets, pilot mode/interval, LangSmith project). A checksum of code + config on the pod template makes
+  every merged change roll the agent. CI fails if the generated bundles are stale (`render_fleet.py --check`).
+- **What is not in Git**: keys and tokens live in Secret `agent-secrets` (+ `agent-db`, `appco-mcp-auth`), created
+  once per cluster by `scripts/bootstrap-fleet-secrets.sh <namespace>` (copied from the old script-managed Secret,
+  never decoded, or from `.env`). Rotate a key by re-running it.
+- **Repo access**: a read-only SSH deploy key scoped to this repo (`scripts/setup-fleet.sh`; private key only in
+  Secret `langchain-lab-git` in `fleet-local`/`fleet-default`).
+- **Drift**: `correctDrift` is on; `fleet.yaml` `comparePatches` ignore `restartedAt`, so an approved restart by
+  the agent (or `demo.sh`) is not reverted. `helm.takeOwnership` adopted the resources first created by the scripts.
+- The pilot's own `gitrepo_failing` / `bundle_not_ready` detectors watch these GitRepos too.
+
+Change flow: edit code/manifests/`fleet/render.yaml` -> `python langgraph-k8s-demo/scripts/render_fleet.py` ->
+PR (CI checks) -> merge -> Fleet deploys within ~1 min. The deploy scripts remain for clusters not under Fleet.
+
 ## CI and security scanning (`.github/workflows/ci.yml`)
 
 Runs on every PR and push to `main`, weekly (new CVEs appear without code changes) and on demand.
