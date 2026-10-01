@@ -1,0 +1,46 @@
+# Dependabot can bump requirements.txt but cannot run scripts. The Fleet bundles embed requirements.txt
+# (ConfigMap agent-reqs + the rollout checksum), so a dependency PR would leave them stale: CI's render
+# check fails and Fleet would not deploy the new packages. This workflow re-renders the bundles on
+# Dependabot PRs, commits them to the PR branch, and starts CI on that commit (pushes made with
+# GITHUB_TOKEN do not trigger workflows; an explicit workflow_dispatch does).
+name: dependabot-render
+
+on:
+  pull_request:
+    paths: ["langgraph-k8s-demo/requirements.txt"]
+
+permissions:
+  contents: write   # push the re-rendered bundles to the Dependabot branch
+  actions: write    # dispatch ci.yml for the new commit
+
+concurrency:
+  group: dependabot-render-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  render:
+    # Only Dependabot's own PRs (same repo); never runs for anyone else's branch.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: ${{ github.head_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: re-render Fleet bundles
+        run: pip install --quiet pyyaml && python langgraph-k8s-demo/scripts/render_fleet.py
+      - name: commit, push and run CI on the rendered commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- fleet/; then echo "bundles already up to date"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add fleet/
+          git commit -m "Re-render Fleet bundles for the dependency update"
+          git push origin "HEAD:${BRANCH}"
+          gh workflow run ci.yml --ref "${BRANCH}"
