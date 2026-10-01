@@ -1,0 +1,170 @@
+# CI for langgraph-k8s-demo: lint, tests, manifest validation, secret scanning and CVE scanning.
+# Supply chain: actions are pinned to full commit SHAs; scanners are downloaded from their GitHub
+# releases and verified against the published SHA-256 checksums before use.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 2 * * 1"   # weekly CVE refresh: new CVEs appear without code changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_DIR: langgraph-k8s-demo
+  PYTHON_VERSION: "3.12"
+  TRIVY_VERSION: "0.74.0"
+  GITLEAKS_VERSION: "8.30.1"
+  KUBECONFORM_VERSION: "0.8.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: lint (ruff, shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: ruff (syntax errors, pyflakes, bugbear)
+        run: pip install --quiet ruff && ruff check --select E9,F,B --line-length 130 --output-format github "$APP_DIR"
+      - name: shellcheck (warnings; SC1090 = sourcing .env files, expected)
+        run: shellcheck --version | head -2 && shellcheck -S warning -e SC1090 "$APP_DIR"/scripts/*.sh
+      - name: bash syntax
+        run: for f in "$APP_DIR"/scripts/*.sh; do bash -n "$f"; done
+
+  test:
+    name: test (pytest + offline e2e on Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: agent
+          POSTGRES_USER: agent
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agent -d agent" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      K8S_MOCK: "1"
+      TOOLSETS: k8s
+      DATABASE_URL: postgresql://agent:ci-only-password@localhost:5432/agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ${{ env.APP_DIR }}/requirements.txt
+      - name: install
+        run: pip install --quiet -r "$APP_DIR/requirements.txt" pytest
+      - name: unit tests (policy, approval flow, helpers)
+        working-directory: ${{ env.APP_DIR }}
+        run: python -m pytest -q tests
+      - name: offline e2e (scripted LLM, mocked K8s, real Postgres; restart-resume)
+        working-directory: ${{ env.APP_DIR }}
+        run: python -m tests_offline
+
+  manifests:
+    name: manifests (kubeconform)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install kubeconform (checksum-verified)
+        run: |
+          base=https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}
+          curl -fsSLO "$base/kubeconform-linux-amd64.tar.gz" && curl -fsSLO "$base/CHECKSUMS"
+          grep " kubeconform-linux-amd64.tar.gz$" CHECKSUMS | sha256sum -c -
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform && sudo mv kubeconform /usr/local/bin/
+      - name: validate (strict; Rancher RoleTemplate has no public schema and is skipped)
+        working-directory: ${{ env.APP_DIR }}
+        run: kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.33.0 k8s/*.yaml k8s/mac/*.yaml k8s/rancher/*.yaml
+
+  secrets:
+    name: secrets (gitleaks, full history)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: install gitleaks (checksum-verified)
+        run: |
+          base=https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}
+          f=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
+          curl -fsSLO "$base/$f" && curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " $f$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$f" gitleaks && sudo mv gitleaks /usr/local/bin/
+      - name: scan every commit (default rules + Rancher token rule in .gitleaks.toml)
+        run: gitleaks git --config .gitleaks.toml --redact --no-banner --verbose .
+
+  cve-deps:
+    name: cve (python dependencies, pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: pip-audit (fails on any known vulnerability)
+        run: pip install --quiet pip-audit && pip-audit -r "$APP_DIR/requirements.txt" --progress-spinner off --desc
+
+  cve-images:
+    name: cve (container images, trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install trivy (checksum-verified)
+        run: |
+          base=https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}
+          f=trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz
+          curl -fsSLO "$base/$f" && curl -fsSLO "$base/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " $f$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$f" trivy && sudo mv trivy /usr/local/bin/ && trivy --version | head -1
+      - name: build agent image
+        run: docker build -t langgraph-k8s-demo:ci "$APP_DIR"
+      - name: agent image - report HIGH/CRITICAL
+        run: trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --format table langgraph-k8s-demo:ci | tee agent-image.txt
+      - name: agent image - GATE on fixable CRITICAL
+        run: trivy image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 langgraph-k8s-demo:ci
+      - name: third-party images in manifests and scripts - report (non-blocking)
+        if: always()
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          images=$( { grep -rhoE 'image:[[:space:]]*[^[:space:]#]+' k8s | awk '{print $2}'; \
+                      grep -rhoE 'IMAGE=[^[:space:]]+' scripts | cut -d= -f2; } | tr -d '"' | sort -u)
+          {
+            echo "### Third-party image CVEs (HIGH/CRITICAL, fixable)"
+            echo "| image | CRITICAL | HIGH |"; echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for img in $images; do
+            json=$(trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json "$img" 2>/dev/null || echo '{}')
+            c=$(echo "$json" | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length')
+            h=$(echo "$json" | jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length')
+            echo "| \`$img\` | $c | $h |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$img: CRITICAL=$c HIGH=$h"
+            if [ "$c" != "0" ]; then echo "::warning title=CVE in $img::$c fixable CRITICAL vulnerabilities - bump the tag"; fi
+          done
+      - name: misconfiguration scan of manifests and Dockerfile - report (non-blocking)
+        if: always()
+        run: trivy config --quiet --severity HIGH,CRITICAL --exit-code 0 "$APP_DIR" | tee config-scan.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: trivy-reports
+          path: |
+            agent-image.txt
+            config-scan.txt
+          retention-days: 30

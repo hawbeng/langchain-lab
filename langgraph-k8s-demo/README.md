@@ -273,6 +273,23 @@ Tear down: `kubectl delete ns llm agent-demo demo`.
 | `ErrImagePull` | Cluster can't reach Docker Hub; mirror `python:3.12-slim`, `postgres:16-alpine`, `nginx`, `busybox` via Harbor |
 | 401 from the LLM or LangSmith | Re-export the key and rerun `deploy.sh` (it updates the `agent-llm` secret and restarts the pod) |
 
+## CI and security scanning (`.github/workflows/ci.yml`)
+
+Runs on every PR and push to `main`, weekly (new CVEs appear without code changes) and on demand.
+Actions are pinned to commit SHAs; scanners are downloaded from their releases and SHA-256-verified.
+
+| Job | Checks | Gate |
+|---|---|---|
+| lint | `ruff` (E9, F, B), `shellcheck -S warning` (SC1090 excluded: sourcing `.env`), `bash -n` | fail |
+| test | `pytest tests/` (policy, approval/reject/policy-block flow, helpers - no cluster/LLM) + `tests_offline.py` against a Postgres service | fail |
+| manifests | `kubeconform -strict` on `k8s/**` (Rancher RoleTemplate skipped: no public schema) | fail |
+| secrets | `gitleaks` over full history, default rules + Rancher token rule (`.gitleaks.toml`) | fail |
+| cve (deps) | `pip-audit -r requirements.txt` | fail on any known CVE |
+| cve (images) | Trivy on the built agent image; third-party images from `k8s/` and scripts; `trivy config` misconfig scan | agent image: fail on fixable CRITICAL; others: report (job summary + `trivy-reports` artifact) |
+
+Dependabot (`.github/dependabot.yml`) opens weekly PRs for pip, the Docker base image and Actions.
+Run locally: `pip install ruff pytest pip-audit && ruff check --select E9,F,B --line-length 130 . && pytest -q tests && pip-audit -r requirements.txt`.
+
 ## Offline test (no cluster, no LLM)
 
 ```bash
