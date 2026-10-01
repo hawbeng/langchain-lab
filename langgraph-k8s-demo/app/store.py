@@ -66,7 +66,7 @@ def configure(pool):
     _pool = pool
     with _pool.connection() as c:
         for stmt in filter(str.strip, SCHEMA.split(";")):  # psycopg3 extended protocol: one statement per call
-            c.execute(stmt)
+            c.execute(stmt, prepare=False)
 
 
 def enabled():
@@ -74,8 +74,11 @@ def enabled():
 
 
 def _q(sql, params=(), one=False):
+    # prepare=False: no server-side prepared plans for these low-volume queries, so a schema change made by a
+    # newer replica (ALTER TABLE during a rolling update) cannot break this one with "cached plan must not
+    # change result type".
     with _pool.connection() as c:
-        cur = c.execute(sql, params)
+        cur = c.execute(sql, params, prepare=False)
         if cur.description is None:
             return None
         return cur.fetchone() if one else cur.fetchall()
@@ -194,8 +197,8 @@ def last_sweep():
 
 def try_lock(conn, key=4242_0001):
     """Session advisory lock so only one replica sweeps at a time."""
-    return conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (key,)).fetchone()["ok"]
+    return conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (key,), prepare=False).fetchone()["ok"]
 
 
 def unlock(conn, key=4242_0001):
-    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+    conn.execute("SELECT pg_advisory_unlock(%s)", (key,), prepare=False)
