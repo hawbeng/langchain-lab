@@ -1,13 +1,24 @@
-# Weekly update PRs; each one runs the CI above (tests + CVE scans) before it can be merged.
+# Weekly update PRs; each one runs the CI (tests + CVE scans) before it can be merged.
+# Grouped so related bumps arrive as one PR instead of several PRs that conflict on adjacent lines.
 version: 2
 updates:
   - package-ecosystem: pip
     directory: /langgraph-k8s-demo
     schedule: {interval: weekly}
-    open-pull-requests-limit: 5
+    groups:
+      python-deps:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /langgraph-k8s-demo
     schedule: {interval: weekly}
+    ignore:
+      # The Python minor version is a runtime decision: the manifests (k8s/30-agent.yaml) and CI use the
+      # same version and must move together, deliberately. Patch/digest updates still come through.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
+    groups:
+      actions:
+        patterns: ["*"]
