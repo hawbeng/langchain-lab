@@ -1,23 +1,35 @@
-"""AI-ops monitor loop: detect (deterministic) -> dedupe (Postgres) -> triage (LLM agent, new
-incidents only) -> propose remediation (approval-gated) -> verify on later sweeps.
+"""AI-ops monitor loop: detect (deterministic) -> dedupe (Postgres) -> triage (LLM agent with remediation
+runbooks, new incidents only) -> remediate with approvals -> verify on later sweeps.
 
-One sweep at a time across replicas (Postgres advisory lock). LLM spend is bounded: only new
-incidents are triaged, at most AIOPS_MAX_TRIAGE_PER_SWEEP per sweep; the rest wait for the next.
+Remediation (see policy.py for tiers, runbooks.py for per-incident guidance):
+  - every action is policy-checked before it can be proposed, and again when it executes;
+  - LOW risk (AIOPS_AUTO_APPROVE=low): status auto_pending; runs when the veto window (AIOPS_VETO_MINUTES)
+    expires unless a human vetoes or approves first (execute_due, every AIOPS_EXECUTOR_SECONDS);
+  - MEDIUM/HIGH: awaiting_approval until a human approves or rejects in the dashboard;
+  - after execution: verifying -> resolved ("fixed ...") or escalated (no further automatic action);
+  - Slack (notify.py) hears about approvals needed, scheduled/executed auto-actions, decisions,
+    escalations and fixes.
+
+One sweep at a time across replicas (Postgres advisory lock); executions are claimed row-by-row.
+LLM spend is bounded: only new incidents are triaged, at most AIOPS_MAX_TRIAGE_PER_SWEEP per sweep.
 
   AIOPS_SWEEP_SECONDS          interval between sweeps (300)
+  AIOPS_EXECUTOR_SECONDS       how often expired veto windows are executed (30)
   AIOPS_MAX_TRIAGE_PER_SWEEP   LLM triages per sweep (3)
-  AIOPS_VERIFY_SWEEPS          sweeps an approved fix gets to clear the condition before escalation (3)
+  AIOPS_VERIFY_SWEEPS          sweeps a fix gets to clear the condition before escalation (3)
 """
+import datetime as dt
 import json
 import logging
 import os
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 
-from app import checks, store
+from app import actions, checks, notify, policy, runbooks, store
 
 log = logging.getLogger("aiops.monitor")
 SWEEP_SECONDS = int(os.environ.get("AIOPS_SWEEP_SECONDS", "300"))
+EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
 MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
 VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
 
@@ -25,6 +37,8 @@ TRIAGE_PROMPT = """AUTOMATED INCIDENT #{id} [{severity}] {kind}
 Cluster: {cluster}
 Detected: {title}
 Detector evidence (JSON): {evidence}
+
+RUNBOOK for {kind}: {runbook}
 
 You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
 workloads inside a cluster prefer the Rancher MCP tools (mcp_inspectPod, mcp_getDeployment,
@@ -37,14 +51,10 @@ Then reply with exactly these sections:
 ROOT CAUSE: one or two sentences, citing tool output.
 IMPACT: what is affected.
 RECOMMENDED FIX: concrete steps.
-If one of your write tools would safely fix it, call it now - it will wait for human approval.
-If no tool can fix it (e.g. host down, missing configuration, network), do NOT call a write tool;
+Follow the runbook: if it says a write tool would safely fix this AND the evidence agrees, call it now -
+the platform applies approvals (low-risk actions run after a veto window, others wait for a human).
+If no tool can fix it (host down, missing configuration, network), do NOT call a write tool;
 describe the manual fix instead. Be concise."""
-
-
-def _text(m):
-    return m.content if isinstance(m.content, str) else "".join(
-        b.get("text", "") for b in m.content if isinstance(b, dict))
 
 
 def config(thread_id, incident):
@@ -60,7 +70,8 @@ def triage(graph, incident_id):
     cfg = config(thread, inc)
     prompt = TRIAGE_PROMPT.format(id=inc["id"], severity=inc["severity"], kind=inc["kind"],
                                   cluster=inc["cluster"] or "-", title=inc["title"],
-                                  evidence=json.dumps(inc["evidence"], default=str)[:3000])
+                                  evidence=json.dumps(inc["evidence"], default=str)[:3000],
+                                  runbook=runbooks.guidance(inc["kind"]))
     try:
         result = graph.invoke({"messages": [HumanMessage(prompt)]}, cfg)
     except Exception as e:  # noqa: BLE001 - keep the incident, surface the failure
@@ -68,12 +79,65 @@ def triage(graph, incident_id):
         store.set_status(inc["id"], "open", summary=f"triage failed: {type(e).__name__}: {e}"[:2000])
         return
     snap = graph.get_state(cfg)
-    summary = next((_text(m) for m in reversed(result["messages"]) if isinstance(m, AIMessage) and _text(m)), "")
-    if snap.interrupts:
-        store.set_status(inc["id"], "awaiting_approval", summary=summary or "(agent proposed an action)",
-                         proposed_action=snap.interrupts[0].value)
-    else:
+    summary = actions.final_answer(result)
+    if not snap.interrupts:
         store.set_status(inc["id"], "triaged", summary=summary)
+        if inc["severity"] == "critical":
+            notify.event("incident", store.get(inc["id"]))
+        return
+    proposal = snap.interrupts[0].value
+    acts = proposal.get("actions", [])
+    risk = policy.max_risk(acts)
+    summary = summary or "(agent proposed an action)"
+    if policy.auto_approvable(acts):
+        at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=policy.VETO_MINUTES)
+        store.set_status(inc["id"], "auto_pending", summary=summary, proposed_action=proposal, risk=risk,
+                         auto_execute_at=at)
+        notify.event("auto_scheduled", store.get(inc["id"]))
+    else:
+        store.set_status(inc["id"], "awaiting_approval", summary=summary, proposed_action=proposal, risk=risk)
+        notify.event("approval_required", store.get(inc["id"]))
+
+
+def execute(graph, inc, approve, by):
+    """Run (or reject) the actions an incident is waiting on. The caller must have claimed the incident
+    (status 'executing'). Returns the updated incident row."""
+    cfg = config(inc["thread_id"], inc)
+    try:
+        result, _, _, blocked = actions.resume_and_audit(graph, cfg, approve, by=by, incident_id=inc["id"])
+    except Exception as e:  # noqa: BLE001 - never leave an incident stuck in 'executing'
+        log.exception("executing incident %s failed", inc["id"])
+        store.set_status(inc["id"], "escalated", resolution=f"remediation failed to run: {type(e).__name__}: {e}"[:500])
+        row = store.get(inc["id"])
+        notify.event("escalated", row)
+        return row
+    final = actions.final_answer(result)
+    if not approve:
+        store.set_status(inc["id"], "triaged", summary=f"{inc['summary']}\n\nREJECTED by {by}: {final}")
+        row = store.get(inc["id"])
+        notify.event("rejected", row, f"Rejected by {by}.")
+        return row
+    if blocked:  # policy changed its mind at execution time (cooldown, budget, mode): nothing ran
+        store.set_status(inc["id"], "escalated", summary=f"{inc['summary']}\n\nNOT EXECUTED: {final}",
+                         resolution=f"blocked by policy at execution time: {', '.join(blocked)}")
+        row = store.get(inc["id"])
+        notify.event("escalated", row)
+        return row
+    auto = by.startswith("auto")
+    store.set_status(inc["id"], "verifying", summary=f"{inc['summary']}\n\nAFTER {'AUTO-' if auto else ''}APPROVAL "
+                     f"({by}): {final}", verify_sweeps=0, auto_executed=auto,
+                     action_at=dt.datetime.now(dt.timezone.utc))
+    row = store.get(inc["id"])
+    notify.event("auto_executed" if auto else "approved", row, f"Decided by {by}; verifying on the next sweeps.")
+    return row
+
+
+def execute_due(graph):
+    """Execute every LOW-risk action whose veto window expired without a human decision."""
+    done = []
+    for inc in store.claim_due_auto():
+        done.append(execute(graph, inc, True, by=f"auto (no veto within {policy.VETO_MINUTES}m)")["id"])
+    return done
 
 
 def sweep(graph, pool):
@@ -87,15 +151,18 @@ def sweep(graph, pool):
             findings = checks.run_all()
             new_ids, resolved = store.reconcile(findings)
             escalated = store.tick_verifying(VERIFY_SWEEPS)
-            stats.update(findings=len(findings), opened=len(new_ids), resolved=resolved)
+            stats.update(findings=len(findings), opened=len(new_ids), resolved=len(resolved))
+            for r in resolved:
+                if (r.get("resolution") or "").startswith("fixed"):
+                    notify.event("fixed", r, r["resolution"])
+            for r in escalated:
+                notify.event("escalated", r, r.get("resolution") or "")
             # Triage new incidents first, then older ones still waiting (e.g. over last sweep's budget).
             pending = new_ids + [r["id"] for r in store.list_incidents(0)
                                  if r["status"] == "open" and r["id"] not in new_ids and not r["summary"]]
             for iid in pending[:MAX_TRIAGE]:
                 triage(graph, iid)
                 stats["triaged"] += 1
-            if escalated:
-                log.warning("escalated incidents (fix did not clear condition): %s", escalated)
             store.sweep_finished(sid, **stats)
             log.info("sweep %s: %s", sid, stats)
             return stats

@@ -6,8 +6,9 @@ one that comes back opens a new incident.
 
 Incident status lifecycle:
   open -> triaging -> triaged                       (root cause written, no action proposed)
-                   -> awaiting_approval -> verifying -> resolved (fixed) | escalated (still failing)
-                                        -> triaged   (rejected by a human)
+                   -> awaiting_approval -> executing -> verifying -> resolved (fixed) | escalated (still failing)
+                   -> auto_pending (LOW risk, veto window) -> executing -> verifying -> ...
+                      awaiting_approval / auto_pending --reject/veto--> triaged
   any active status -> resolved                     (condition cleared on its own)
 """
 import json
@@ -34,6 +35,9 @@ CREATE TABLE IF NOT EXISTS aiops_incidents (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS aiops_incidents_active_fp
   ON aiops_incidents (fingerprint) WHERE resolved_at IS NULL;
+ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS risk TEXT;
+ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_execute_at TIMESTAMPTZ;
+ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_executed BOOLEAN NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS aiops_actions (
   id          BIGSERIAL PRIMARY KEY,
   at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -80,7 +84,7 @@ def _q(sql, params=(), one=False):
 # ---------------------------------------------------------------- incidents
 def reconcile(findings):
     """Upsert this sweep's findings; resolve active incidents whose finding is gone.
-    Returns (new_incident_ids, resolved_count)."""
+    Returns (new_incident_ids, resolved_incident_rows)."""
     new_ids = []
     seen = set()
     for f in findings:
@@ -95,23 +99,38 @@ def reconcile(findings):
                      (f["fingerprint"], f["kind"], f["severity"], f.get("cluster"), f["title"],
                       json.dumps(f["evidence"], default=str)), one=True)
             new_ids.append(row["id"])
-    resolved = 0
-    for inc in _q(f"SELECT id, fingerprint, status FROM aiops_incidents WHERE {ACTIVE}"):
+    resolved = []
+    for inc in _q(f"SELECT id, fingerprint, status, auto_executed FROM aiops_incidents WHERE {ACTIVE}"):
         if inc["fingerprint"] not in seen:
-            why = "fixed after approved remediation" if inc["status"] == "verifying" else "condition cleared"
-            _q("UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s WHERE id=%s",
-               (why, inc["id"]))
-            resolved += 1
+            if inc["status"] == "executing":
+                continue  # an action is running right now; let it finish and record its outcome
+            why = ("condition cleared" if inc["status"] != "verifying" else
+                   "fixed by automatic remediation" if inc["auto_executed"] else "fixed after approved remediation")
+            resolved.append(_q("""UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s
+                                  WHERE id=%s RETURNING *""", (why, inc["id"]), one=True))
     return new_ids, resolved
+
+
+def claim(incident_id, from_statuses):
+    """Atomically move an incident to 'executing' if it is still in one of from_statuses (human approve vs.
+    veto-timer races, several replicas). Returns the row, or None if someone else got there first."""
+    return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id=%s AND status = ANY(%s) AND {ACTIVE}
+                  RETURNING *""", (incident_id, list(from_statuses)), one=True)
+
+
+def claim_due_auto():
+    """Claim every auto_pending incident whose veto window has expired."""
+    return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id IN (
+                    SELECT id FROM aiops_incidents WHERE status='auto_pending' AND auto_execute_at <= now() AND {ACTIVE}
+                    FOR UPDATE SKIP LOCKED) RETURNING *""")
 
 
 def tick_verifying(max_sweeps):
     """Incidents still failing after an approved fix: escalate after max_sweeps checks."""
     _q(f"UPDATE aiops_incidents SET verify_sweeps = verify_sweeps + 1 WHERE status='verifying' AND {ACTIVE}")
-    rows = _q(f"""UPDATE aiops_incidents SET status='escalated',
+    return _q(f"""UPDATE aiops_incidents SET status='escalated',
                   resolution='remediation did not clear the condition - needs a human'
-                  WHERE status='verifying' AND verify_sweeps >= %s AND {ACTIVE} RETURNING id""", (max_sweeps,))
-    return [r["id"] for r in rows]
+                  WHERE status='verifying' AND verify_sweeps >= %s AND {ACTIVE} RETURNING *""", (max_sweeps,))
 
 
 def set_status(incident_id, status, **fields):

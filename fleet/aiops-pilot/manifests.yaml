@@ -453,7 +453,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: bae29534ceb55cdb
+        aiops/checksum: 693976546400bab5
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -584,6 +584,45 @@ metadata:
     aiops/source: langgraph-k8s-demo/app
 data:
   __init__.py: ''
+  actions.py: |
+    """Execute (or reject) the write actions a paused agent thread is waiting on - one code path for human
+    approvals, vetoes and veto-window auto-approvals. Every action gets an audit row with who decided."""
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.types import Command
+
+    from app import store
+
+
+    def text(m):
+        if isinstance(m.content, str):
+            return m.content
+        return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in m.content)
+
+
+    class NothingPending(Exception):
+        pass
+
+
+    def resume_and_audit(graph, cfg, approve, by, incident_id=None):
+        """Resume a paused thread. Returns (result, prior_len, outputs, blocked) where outputs maps tool name
+        -> tool result and blocked lists actions the policy refused at execution time."""
+        snap = graph.get_state(cfg)
+        if not snap.interrupts:
+            raise NothingPending("nothing is awaiting approval on this thread")
+        actions = snap.interrupts[0].value.get("actions", [])
+        prior = len(snap.values.get("messages", []))
+        result = graph.invoke(Command(resume={"approve": approve}), cfg)
+        outputs = {m.name: text(m) for m in result["messages"][prior:] if isinstance(m, ToolMessage)}
+        blocked = [a["tool"] for a in actions if outputs.get(a["tool"], "").startswith("BLOCKED by policy")]
+        for a in actions:
+            store.record_action(a["tool"], a["args"], "approved" if approve else "rejected", decided_by=by,
+                                result=outputs.get(a["tool"], ""), incident_id=incident_id,
+                                thread_id=cfg["configurable"]["thread_id"])
+        return result, prior, outputs, blocked
+
+
+    def final_answer(result):
+        return next((text(m) for m in reversed(result["messages"]) if isinstance(m, AIMessage) and text(m)), "")
   appco_tools.py: |
     """SUSE Application Collection MCP server (https://mcp.apps.rancher.io) - the server behind Rancher's
     "SUSE-Application-Collection" agent - exposed as `appco_<tool>`. Read-only:
@@ -792,74 +831,86 @@ data:
     \ { color: var(--warn); } .sev.info { color: var(--info); }\n  .title { font-weight: 600; word-break: break-word; }\n\
     \  .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }\n  .status { font-size: 12px; padding: 2px 8px; border-radius:\
     \ 999px; background: var(--chip); white-space: nowrap; }\n  .status.awaiting_approval { background: var(--warn); color:\
-    \ var(--accent-text); }\n  .status.escalated { background: var(--crit); color: var(--accent-text); }\n  .status.resolved\
-    \ { color: var(--ok); } .status.verifying { color: var(--info); }\n  .inc-body { display: none; padding: 0 12px 12px;\
-    \ border-top: 1px solid var(--border); }\n  .card.open .inc-body { display: block; }\n  pre { background: var(--code);\
-    \ border-radius: 6px; padding: 10px; white-space: pre-wrap; word-break: break-word;\n    margin: 8px 0; font: 12px/1.5\
-    \ ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; }\n  .label { font-size:\
-    \ 12px; font-weight: 600; color: var(--muted); margin-top: 10px; }\n  .approve { display: flex; flex-wrap: wrap; gap:\
-    \ 8px; margin-top: 8px; }\n  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid\
-    \ var(--border);\n    border-radius: 8px; overflow: hidden; font-size: 13px; }\n  th, td { text-align: left; padding:\
-    \ 6px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }\n  th { color: var(--muted); font-weight: 600;\
-    \ font-size: 12px; }\n  .scroll { overflow-x: auto; }\n  .empty { color: var(--muted); padding: 12px; }\n  #msg { font-size:\
-    \ 12px; color: var(--muted); min-height: 16px; }\n  @media (max-width: 640px) { .inc-head { grid-template-columns: 1fr;\
-    \ } }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Rancher AI Ops <span class=\"chip\">pilot</span></h1>\n \
-    \   <div class=\"chips\" id=\"status\" style=\"margin-top:6px\"></div>\n  </div>\n  <div class=\"controls\">\n    <input\
-    \ id=\"who\" placeholder=\"your name\" autocomplete=\"name\">\n    <input id=\"token\" type=\"password\" placeholder=\"\
-    dashboard token\">\n    <button class=\"primary\" id=\"sweep\">Run sweep now</button>\n  </div>\n</header>\n<main>\n \
-    \ <div id=\"msg\"></div>\n  <h2>Incidents</h2>\n  <div id=\"incidents\"><div class=\"empty\">Loading...</div></div>\n\
-    \  <h2>Audit log</h2>\n  <div class=\"scroll\"><table><thead><tr><th>When</th><th>Incident</th><th>Action</th><th>Decision</th><th>By</th><th>Result</th></tr></thead>\n\
+    \ var(--accent-text); }\n  .status.auto_pending { background: var(--info); color: var(--accent-text); }\n  .status.executing\
+    \ { color: var(--info); }\n  .risk { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; border:\
+    \ 1px solid currentColor; }\n  .risk.low { color: var(--ok); } .risk.medium { color: var(--warn); } .risk.high { color:\
+    \ var(--crit); }\n  .status.escalated { background: var(--crit); color: var(--accent-text); }\n  .status.resolved { color:\
+    \ var(--ok); } .status.verifying { color: var(--info); }\n  .inc-body { display: none; padding: 0 12px 12px; border-top:\
+    \ 1px solid var(--border); }\n  .card.open .inc-body { display: block; }\n  pre { background: var(--code); border-radius:\
+    \ 6px; padding: 10px; white-space: pre-wrap; word-break: break-word;\n    margin: 8px 0; font: 12px/1.5 ui-monospace,\
+    \ SFMono-Regular, Menlo, Consolas, monospace; max-height: 420px; overflow: auto; }\n  .label { font-size: 12px; font-weight:\
+    \ 600; color: var(--muted); margin-top: 10px; }\n  .approve { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px;\
+    \ }\n  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border);\n  \
+    \  border-radius: 8px; overflow: hidden; font-size: 13px; }\n  th, td { text-align: left; padding: 6px 10px; border-bottom:\
+    \ 1px solid var(--border); vertical-align: top; }\n  th { color: var(--muted); font-weight: 600; font-size: 12px; }\n\
+    \  .scroll { overflow-x: auto; }\n  .empty { color: var(--muted); padding: 12px; }\n  #msg { font-size: 12px; color: var(--muted);\
+    \ min-height: 16px; }\n  @media (max-width: 640px) { .inc-head { grid-template-columns: 1fr; } }\n</style>\n</head>\n\
+    <body>\n<header>\n  <div>\n    <h1>Rancher AI Ops <span class=\"chip\">pilot</span></h1>\n    <div class=\"chips\" id=\"\
+    status\" style=\"margin-top:6px\"></div>\n  </div>\n  <div class=\"controls\">\n    <input id=\"who\" placeholder=\"your\
+    \ name\" autocomplete=\"name\">\n    <input id=\"token\" type=\"password\" placeholder=\"dashboard token\">\n    <button\
+    \ class=\"primary\" id=\"sweep\">Run sweep now</button>\n  </div>\n</header>\n<main>\n  <div id=\"msg\"></div>\n  <h2>Incidents</h2>\n\
+    \  <div id=\"incidents\"><div class=\"empty\">Loading...</div></div>\n  <h2>Audit log</h2>\n  <div class=\"scroll\"><table><thead><tr><th>When</th><th>Incident</th><th>Action</th><th>Decision</th><th>By</th><th>Result</th></tr></thead>\n\
     \    <tbody id=\"actions\"></tbody></table></div>\n</main>\n<script>\nconst $ = (id) => document.getElementById(id);\n\
     const esc = (s) => String(s ?? \"\").replace(/[&<>\"']/g, (c) => ({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"\
     &quot;\",\"'\":\"&#39;\"}[c]));\nconst ago = (t) => { if (!t) return \"-\"; const s = Math.max(0, (Date.now() - new Date(t))\
     \ / 1000);\n  return s < 120 ? `${Math.round(s)}s ago` : s < 7200 ? `${Math.round(s/60)}m ago` : s < 172800 ? `${Math.round(s/3600)}h\
-    \ ago` : `${Math.round(s/86400)}d ago`; };\nconst store = { get(k) { try { return localStorage.getItem(k) || \"\"; } catch\
+    \ ago` : `${Math.round(s/86400)}d ago`; };\nconst until = (t) => { if (!t) return \"soon\"; const s = Math.round((new\
+    \ Date(t) - Date.now()) / 1000);\n  return s <= 0 ? \"now\" : s < 120 ? `in ${s}s` : `in ${Math.round(s / 60)}m (${new\
+    \ Date(t).toLocaleTimeString()})`; };\nconst store = { get(k) { try { return localStorage.getItem(k) || \"\"; } catch\
     \ { return \"\"; } },\n                set(k, v) { try { localStorage.setItem(k, v); } catch {} } };\nconst openIds =\
-    \ new Set();\n$(\"who\").value = store.get(\"aiops-who\"); $(\"token\").value = store.get(\"aiops-token\");\n$(\"who\"\
-    ).onchange = () => store.set(\"aiops-who\", $(\"who\").value);\n$(\"token\").onchange = () => store.set(\"aiops-token\"\
-    , $(\"token\").value);\n\nasync function post(path, body) {\n  const r = await fetch(path, { method: \"POST\", headers:\
-    \ { \"content-type\": \"application/json\",\n    \"X-AIOps-Token\": $(\"token\").value }, body: body ? JSON.stringify(body)\
+    \ new Set();\nconst deepLink = location.hash.match(/^#incident-(\\d+)$/);  // Slack links open that incident\nif (deepLink)\
+    \ openIds.add(deepLink[1]);\n$(\"who\").value = store.get(\"aiops-who\"); $(\"token\").value = store.get(\"aiops-token\"\
+    );\n$(\"who\").onchange = () => store.set(\"aiops-who\", $(\"who\").value);\n$(\"token\").onchange = () => store.set(\"\
+    aiops-token\", $(\"token\").value);\n\nasync function post(path, body) {\n  const r = await fetch(path, { method: \"POST\"\
+    , headers: { \"content-type\": \"application/json\",\n    \"X-AIOps-Token\": $(\"token\").value }, body: body ? JSON.stringify(body)\
     \ : undefined });\n  const j = await r.json().catch(() => ({}));\n  if (!r.ok) throw new Error(j.detail || r.statusText);\n\
     \  return j;\n}\nconst say = (t) => { $(\"msg\").textContent = t; };\n\nasync function refresh() {\n  try {\n    const\
     \ [st, incs, acts] = await Promise.all([\"/api/status\", \"/api/incidents\", \"/api/actions\"]\n      .map((u) => fetch(u).then((r)\
     \ => r.json())));\n    const ls = st.last_sweep || {};\n    $(\"status\").innerHTML = [\n      [\"mode\", st.mode], [\"\
     monitor\", st.monitor ? `every ${st.sweep_seconds}s` : \"off\"],\n      [\"downstream\", st.downstream ? \"on\" : \"off\"\
     ], [\"last sweep\", ago(ls.finished_at || ls.started_at)],\n      [\"findings\", ls.findings ?? \"-\"], [\"budget\", `${st.max_actions_per_hour}/h,\
-    \ cooldown ${st.cooldown_minutes}m`],\n    ].map(([k, v]) => `<span class=\"chip\">${esc(k)} <b>${esc(v)}</b></span>`).join(\"\
-    \") +\n      (ls.error ? `<span class=\"chip\" style=\"color:var(--crit)\">sweep error: ${esc(ls.error)}</span>` : \"\"\
-    );\n    $(\"incidents\").innerHTML = incs.length ? incs.map(card).join(\"\") : `<div class=\"empty\">No incidents in the\
-    \ last 24h.</div>`;\n    document.querySelectorAll(\".inc-head\").forEach((h) => h.onclick = () => {\n      const c =\
-    \ h.parentElement, id = c.dataset.id; c.classList.toggle(\"open\");\n      c.classList.contains(\"open\") ? openIds.add(id)\
-    \ : openIds.delete(id); });\n    document.querySelectorAll(\"[data-decide]\").forEach((b) => b.onclick = (e) => { e.stopPropagation();\n\
-    \      decide(b.dataset.id, b.dataset.decide === \"approve\"); });\n    document.querySelectorAll(\"[data-retriage]\"\
-    ).forEach((b) => b.onclick = async (e) => { e.stopPropagation();\n      b.disabled = true; say(`Re-triaging #${b.dataset.retriage}...`);\n\
-    \      try { await post(`/api/incidents/${b.dataset.retriage}/retriage`); say(\"Re-triaged.\"); } catch (err) { say(err.message);\
-    \ }\n      refresh(); });\n    $(\"actions\").innerHTML = acts.length ? acts.map((a) => `<tr><td>${esc(ago(a.at))}</td><td>${esc(a.incident_id\
-    \ ? \"#\" + a.incident_id : \"-\")}</td>\n      <td>${esc(a.tool)} ${esc(JSON.stringify(a.args))}</td><td>${esc(a.decision)}</td><td>${esc(a.decided_by)}</td>\n\
-    \      <td>${esc((a.result || \"\").slice(0, 160))}</td></tr>`).join(\"\") : `<tr><td colspan=\"6\" class=\"empty\">No\
-    \ actions yet.</td></tr>`;\n  } catch (e) { say(`Refresh failed: ${e.message}`); }\n}\n\nfunction card(i) {\n  const pa\
-    \ = i.proposed_action, open = openIds.has(String(i.id)) ? \" open\" : \"\";\n  const actions = pa && pa.actions ? pa.actions.map((a)\
-    \ => `${a.tool}(${JSON.stringify(a.args)})` +\n    (a.preview ? `\\n\\nDRY-RUN PREVIEW (Rancher MCP plan):\\n${a.preview}`\
-    \ : \"\")).join(\"\\n\\n\") : \"\";\n  return `<div class=\"card${open}\" data-id=\"${i.id}\">\n    <div class=\"inc-head\"\
-    >\n      <div class=\"sev ${esc(i.severity)}\">${esc(i.severity)}<div class=\"meta\">#${i.id}</div></div>\n      <div><div\
-    \ class=\"title\">${esc(i.title)}</div>\n        <div class=\"meta\">${esc(i.kind)} \xB7 ${esc(i.cluster || \"-\")} \xB7\
-    \ first ${esc(ago(i.first_seen))} \xB7 last ${esc(ago(i.last_seen))}\n        ${i.resolved_at ? \" \xB7 resolved \" +\
-    \ esc(ago(i.resolved_at)) + \" (\" + esc(i.resolution) + \")\" : \"\"}</div></div>\n      <span class=\"status ${esc(i.status)}\"\
-    >${esc(i.status.replace(\"_\", \" \"))}</span>\n    </div>\n    <div class=\"inc-body\">\n      ${i.status === \"awaiting_approval\"\
-    \ ? `<div class=\"label\">Proposed action (waiting for approval)</div><pre>${esc(actions)}</pre>\n        <div class=\"\
-    approve\"><button class=\"primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve</button>\n        <button class=\"\
-    danger\" data-decide=\"reject\" data-id=\"${i.id}\">Reject</button></div>` : \"\"}\n      <div class=\"label\">Agent analysis</div><pre>${esc(i.summary\
-    \ || (i.status === \"open\" ? \"Waiting for triage...\" : \"-\"))}</pre>\n      ${i.status === \"escalated\" ? `<div class=\"\
-    label\" style=\"color:var(--crit)\">${esc(i.resolution)}</div>` : \"\"}\n      <div class=\"label\">Detector evidence</div><pre>${esc(JSON.stringify(i.evidence,\
-    \ null, 2))}</pre>\n      ${!i.resolved_at && [\"triaged\", \"open\", \"escalated\"].includes(i.status) ?\n        `<button\
-    \ data-retriage=\"${i.id}\">Re-triage with the agent</button>` : \"\"}\n      <div class=\"meta\">LangSmith: filter by\
-    \ tag incident-${i.id}</div>\n    </div></div>`;\n}\n\nasync function decide(id, approve) {\n  const who = $(\"who\").value.trim();\n\
-    \  if (!who) { say(\"Enter your name first - approvals are audited.\"); return; }\n  say(`${approve ? \"Approving\" :\
-    \ \"Rejecting\"} #${id}...`);\n  try { await post(`/api/incidents/${id}/decision`, { approve, by: who });\n        say(`#${id}\
-    \ ${approve ? \"approved - fix executed, verifying on next sweeps\" : \"rejected\"}.`); }\n  catch (e) { say(`Failed:\
-    \ ${e.message}`); }\n  refresh();\n}\n\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping\
-    \ (new incidents are triaged by the agent; can take a minute)...\");\n  try { const s = await post(\"/api/sweep\"); say(`Sweep\
-    \ done: ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }\n  catch (e) { say(`Sweep\
+    \ cooldown ${st.cooldown_minutes}m`],\n      [\"auto-approve\", st.auto_approve === \"low\" ? `LOW risk after ${st.veto_minutes}m\
+    \ veto window` : \"off\"],\n      [\"slack\", st.notify ? \"on\" : \"off\"],\n    ].map(([k, v]) => `<span class=\"chip\"\
+    >${esc(k)} <b>${esc(v)}</b></span>`).join(\"\") +\n      (ls.error ? `<span class=\"chip\" style=\"color:var(--crit)\"\
+    >sweep error: ${esc(ls.error)}</span>` : \"\");\n    $(\"incidents\").innerHTML = incs.length ? incs.map(card).join(\"\
+    \") : `<div class=\"empty\">No incidents in the last 24h.</div>`;\n    document.querySelectorAll(\".inc-head\").forEach((h)\
+    \ => h.onclick = () => {\n      const c = h.parentElement, id = c.dataset.id; c.classList.toggle(\"open\");\n      c.classList.contains(\"\
+    open\") ? openIds.add(id) : openIds.delete(id); });\n    document.querySelectorAll(\"[data-decide]\").forEach((b) => b.onclick\
+    \ = (e) => { e.stopPropagation();\n      decide(b.dataset.id, b.dataset.decide === \"approve\"); });\n    document.querySelectorAll(\"\
+    [data-retriage]\").forEach((b) => b.onclick = async (e) => { e.stopPropagation();\n      b.disabled = true; say(`Re-triaging\
+    \ #${b.dataset.retriage}...`);\n      try { await post(`/api/incidents/${b.dataset.retriage}/retriage`); say(\"Re-triaged.\"\
+    ); } catch (err) { say(err.message); }\n      refresh(); });\n    $(\"actions\").innerHTML = acts.length ? acts.map((a)\
+    \ => `<tr><td>${esc(ago(a.at))}</td><td>${esc(a.incident_id ? \"#\" + a.incident_id : \"-\")}</td>\n      <td>${esc(a.tool)}\
+    \ ${esc(JSON.stringify(a.args))}</td><td>${esc(a.decision)}</td><td>${esc(a.decided_by)}</td>\n      <td>${esc((a.result\
+    \ || \"\").slice(0, 160))}</td></tr>`).join(\"\") : `<tr><td colspan=\"6\" class=\"empty\">No actions yet.</td></tr>`;\n\
+    \  } catch (e) { say(`Refresh failed: ${e.message}`); }\n}\n\nfunction card(i) {\n  const pa = i.proposed_action, open\
+    \ = openIds.has(String(i.id)) ? \" open\" : \"\";\n  const actions = pa && pa.actions ? pa.actions.map((a) => `${a.tool}(${JSON.stringify(a.args)})`\
+    \ +\n    (a.preview ? `\\n\\nDRY-RUN PREVIEW (Rancher MCP plan):\\n${a.preview}` : \"\")).join(\"\\n\\n\") : \"\";\n \
+    \ return `<div class=\"card${open}\" data-id=\"${i.id}\" id=\"incident-${i.id}\">\n    <div class=\"inc-head\">\n    \
+    \  <div class=\"sev ${esc(i.severity)}\">${esc(i.severity)}<div class=\"meta\">#${i.id}</div></div>\n      <div><div class=\"\
+    title\">${esc(i.title)}</div>\n        <div class=\"meta\">${esc(i.kind)} \xB7 ${esc(i.cluster || \"-\")} \xB7 first ${esc(ago(i.first_seen))}\
+    \ \xB7 last ${esc(ago(i.last_seen))}\n        ${i.resolved_at ? \" \xB7 resolved \" + esc(ago(i.resolved_at)) + \" (\"\
+    \ + esc(i.resolution) + \")\" : \"\"}</div></div>\n      <span>${i.risk ? `<span class=\"risk ${esc(i.risk)}\">${esc(i.risk)}</span>\
+    \ ` : \"\"}<span class=\"status ${esc(i.status)}\">${esc(i.status.replace(\"_\", \" \"))}</span></span>\n    </div>\n\
+    \    <div class=\"inc-body\">\n      ${i.status === \"awaiting_approval\" ? `<div class=\"label\">Proposed action (${esc(i.risk\
+    \ || \"?\")} risk - waiting for approval)</div><pre>${esc(actions)}</pre>\n        <div class=\"approve\"><button class=\"\
+    primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve</button>\n        <button class=\"danger\" data-decide=\"\
+    reject\" data-id=\"${i.id}\">Reject</button></div>` : \"\"}\n      ${i.status === \"auto_pending\" ? `<div class=\"label\"\
+    >Low-risk action - runs automatically ${esc(until(i.auto_execute_at))} unless vetoed</div><pre>${esc(actions)}</pre>\n\
+    \        <div class=\"approve\"><button class=\"primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve now</button>\n\
+    \        <button class=\"danger\" data-decide=\"reject\" data-id=\"${i.id}\">Veto</button></div>` : \"\"}\n      <div\
+    \ class=\"label\">Agent analysis</div><pre>${esc(i.summary || (i.status === \"open\" ? \"Waiting for triage...\" : \"\
+    -\"))}</pre>\n      ${i.status === \"escalated\" ? `<div class=\"label\" style=\"color:var(--crit)\">${esc(i.resolution)}</div>`\
+    \ : \"\"}\n      <div class=\"label\">Detector evidence</div><pre>${esc(JSON.stringify(i.evidence, null, 2))}</pre>\n\
+    \      ${!i.resolved_at && [\"triaged\", \"open\", \"escalated\"].includes(i.status) ?\n        `<button data-retriage=\"\
+    ${i.id}\">Re-triage with the agent</button>` : \"\"}\n      <div class=\"meta\">LangSmith: filter by tag incident-${i.id}</div>\n\
+    \    </div></div>`;\n}\n\nasync function decide(id, approve) {\n  const who = $(\"who\").value.trim();\n  if (!who) {\
+    \ say(\"Enter your name first - approvals are audited.\"); return; }\n  say(`${approve ? \"Approving\" : \"Rejecting\"\
+    } #${id}...`);\n  try { await post(`/api/incidents/${id}/decision`, { approve, by: who });\n        say(`#${id} ${approve\
+    \ ? \"approved - fix executed, verifying on next sweeps\" : \"rejected\"}.`); }\n  catch (e) { say(`Failed: ${e.message}`);\
+    \ }\n  refresh();\n}\n\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping (new incidents\
+    \ are triaged by the agent; can take a minute)...\");\n  try { const s = await post(\"/api/sweep\"); say(`Sweep done:\
+    \ ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }\n  catch (e) { say(`Sweep\
     \ failed: ${e.message}`); }\n  $(\"sweep\").disabled = false; refresh();\n};\nrefresh(); setInterval(refresh, 15000);\n\
     </script>\n</body>\n</html>\n"
   downstream_tools.py: |
@@ -1036,6 +1087,8 @@ data:
     READ_TOOLS = [downstream_find_problem_pods, downstream_list_pods, downstream_get_warning_events,
                   downstream_get_pod_logs]
     WRITE_TOOLS = [downstream_rollout_restart]
+    if not (configured() or MOCK):  # no restricted Rancher token yet: offer nothing rather than failing tools
+        READ_TOOLS, WRITE_TOOLS = [], []
     ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
   graph.py: |
     r"""Cluster-ops agent built as an explicit LangGraph StateGraph.
@@ -1419,26 +1472,38 @@ data:
     READ_TOOLS, WRITE_TOOLS, PREVIEWS = _load()
     ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
   monitor.py: |
-    """AI-ops monitor loop: detect (deterministic) -> dedupe (Postgres) -> triage (LLM agent, new
-    incidents only) -> propose remediation (approval-gated) -> verify on later sweeps.
+    """AI-ops monitor loop: detect (deterministic) -> dedupe (Postgres) -> triage (LLM agent with remediation
+    runbooks, new incidents only) -> remediate with approvals -> verify on later sweeps.
 
-    One sweep at a time across replicas (Postgres advisory lock). LLM spend is bounded: only new
-    incidents are triaged, at most AIOPS_MAX_TRIAGE_PER_SWEEP per sweep; the rest wait for the next.
+    Remediation (see policy.py for tiers, runbooks.py for per-incident guidance):
+      - every action is policy-checked before it can be proposed, and again when it executes;
+      - LOW risk (AIOPS_AUTO_APPROVE=low): status auto_pending; runs when the veto window (AIOPS_VETO_MINUTES)
+        expires unless a human vetoes or approves first (execute_due, every AIOPS_EXECUTOR_SECONDS);
+      - MEDIUM/HIGH: awaiting_approval until a human approves or rejects in the dashboard;
+      - after execution: verifying -> resolved ("fixed ...") or escalated (no further automatic action);
+      - Slack (notify.py) hears about approvals needed, scheduled/executed auto-actions, decisions,
+        escalations and fixes.
+
+    One sweep at a time across replicas (Postgres advisory lock); executions are claimed row-by-row.
+    LLM spend is bounded: only new incidents are triaged, at most AIOPS_MAX_TRIAGE_PER_SWEEP per sweep.
 
       AIOPS_SWEEP_SECONDS          interval between sweeps (300)
+      AIOPS_EXECUTOR_SECONDS       how often expired veto windows are executed (30)
       AIOPS_MAX_TRIAGE_PER_SWEEP   LLM triages per sweep (3)
-      AIOPS_VERIFY_SWEEPS          sweeps an approved fix gets to clear the condition before escalation (3)
+      AIOPS_VERIFY_SWEEPS          sweeps a fix gets to clear the condition before escalation (3)
     """
+    import datetime as dt
     import json
     import logging
     import os
 
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages import HumanMessage
 
-    from app import checks, store
+    from app import actions, checks, notify, policy, runbooks, store
 
     log = logging.getLogger("aiops.monitor")
     SWEEP_SECONDS = int(os.environ.get("AIOPS_SWEEP_SECONDS", "300"))
+    EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
     MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
     VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
 
@@ -1446,6 +1511,8 @@ data:
     Cluster: {cluster}
     Detected: {title}
     Detector evidence (JSON): {evidence}
+
+    RUNBOOK for {kind}: {runbook}
 
     You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
     workloads inside a cluster prefer the Rancher MCP tools (mcp_inspectPod, mcp_getDeployment,
@@ -1458,14 +1525,10 @@ data:
     ROOT CAUSE: one or two sentences, citing tool output.
     IMPACT: what is affected.
     RECOMMENDED FIX: concrete steps.
-    If one of your write tools would safely fix it, call it now - it will wait for human approval.
-    If no tool can fix it (e.g. host down, missing configuration, network), do NOT call a write tool;
+    Follow the runbook: if it says a write tool would safely fix this AND the evidence agrees, call it now -
+    the platform applies approvals (low-risk actions run after a veto window, others wait for a human).
+    If no tool can fix it (host down, missing configuration, network), do NOT call a write tool;
     describe the manual fix instead. Be concise."""
-
-
-    def _text(m):
-        return m.content if isinstance(m.content, str) else "".join(
-            b.get("text", "") for b in m.content if isinstance(b, dict))
 
 
     def config(thread_id, incident):
@@ -1481,7 +1544,8 @@ data:
         cfg = config(thread, inc)
         prompt = TRIAGE_PROMPT.format(id=inc["id"], severity=inc["severity"], kind=inc["kind"],
                                       cluster=inc["cluster"] or "-", title=inc["title"],
-                                      evidence=json.dumps(inc["evidence"], default=str)[:3000])
+                                      evidence=json.dumps(inc["evidence"], default=str)[:3000],
+                                      runbook=runbooks.guidance(inc["kind"]))
         try:
             result = graph.invoke({"messages": [HumanMessage(prompt)]}, cfg)
         except Exception as e:  # noqa: BLE001 - keep the incident, surface the failure
@@ -1489,12 +1553,65 @@ data:
             store.set_status(inc["id"], "open", summary=f"triage failed: {type(e).__name__}: {e}"[:2000])
             return
         snap = graph.get_state(cfg)
-        summary = next((_text(m) for m in reversed(result["messages"]) if isinstance(m, AIMessage) and _text(m)), "")
-        if snap.interrupts:
-            store.set_status(inc["id"], "awaiting_approval", summary=summary or "(agent proposed an action)",
-                             proposed_action=snap.interrupts[0].value)
-        else:
+        summary = actions.final_answer(result)
+        if not snap.interrupts:
             store.set_status(inc["id"], "triaged", summary=summary)
+            if inc["severity"] == "critical":
+                notify.event("incident", store.get(inc["id"]))
+            return
+        proposal = snap.interrupts[0].value
+        acts = proposal.get("actions", [])
+        risk = policy.max_risk(acts)
+        summary = summary or "(agent proposed an action)"
+        if policy.auto_approvable(acts):
+            at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=policy.VETO_MINUTES)
+            store.set_status(inc["id"], "auto_pending", summary=summary, proposed_action=proposal, risk=risk,
+                             auto_execute_at=at)
+            notify.event("auto_scheduled", store.get(inc["id"]))
+        else:
+            store.set_status(inc["id"], "awaiting_approval", summary=summary, proposed_action=proposal, risk=risk)
+            notify.event("approval_required", store.get(inc["id"]))
+
+
+    def execute(graph, inc, approve, by):
+        """Run (or reject) the actions an incident is waiting on. The caller must have claimed the incident
+        (status 'executing'). Returns the updated incident row."""
+        cfg = config(inc["thread_id"], inc)
+        try:
+            result, _, _, blocked = actions.resume_and_audit(graph, cfg, approve, by=by, incident_id=inc["id"])
+        except Exception as e:  # noqa: BLE001 - never leave an incident stuck in 'executing'
+            log.exception("executing incident %s failed", inc["id"])
+            store.set_status(inc["id"], "escalated", resolution=f"remediation failed to run: {type(e).__name__}: {e}"[:500])
+            row = store.get(inc["id"])
+            notify.event("escalated", row)
+            return row
+        final = actions.final_answer(result)
+        if not approve:
+            store.set_status(inc["id"], "triaged", summary=f"{inc['summary']}\n\nREJECTED by {by}: {final}")
+            row = store.get(inc["id"])
+            notify.event("rejected", row, f"Rejected by {by}.")
+            return row
+        if blocked:  # policy changed its mind at execution time (cooldown, budget, mode): nothing ran
+            store.set_status(inc["id"], "escalated", summary=f"{inc['summary']}\n\nNOT EXECUTED: {final}",
+                             resolution=f"blocked by policy at execution time: {', '.join(blocked)}")
+            row = store.get(inc["id"])
+            notify.event("escalated", row)
+            return row
+        auto = by.startswith("auto")
+        store.set_status(inc["id"], "verifying", summary=f"{inc['summary']}\n\nAFTER {'AUTO-' if auto else ''}APPROVAL "
+                         f"({by}): {final}", verify_sweeps=0, auto_executed=auto,
+                         action_at=dt.datetime.now(dt.timezone.utc))
+        row = store.get(inc["id"])
+        notify.event("auto_executed" if auto else "approved", row, f"Decided by {by}; verifying on the next sweeps.")
+        return row
+
+
+    def execute_due(graph):
+        """Execute every LOW-risk action whose veto window expired without a human decision."""
+        done = []
+        for inc in store.claim_due_auto():
+            done.append(execute(graph, inc, True, by=f"auto (no veto within {policy.VETO_MINUTES}m)")["id"])
+        return done
 
 
     def sweep(graph, pool):
@@ -1508,15 +1625,18 @@ data:
                 findings = checks.run_all()
                 new_ids, resolved = store.reconcile(findings)
                 escalated = store.tick_verifying(VERIFY_SWEEPS)
-                stats.update(findings=len(findings), opened=len(new_ids), resolved=resolved)
+                stats.update(findings=len(findings), opened=len(new_ids), resolved=len(resolved))
+                for r in resolved:
+                    if (r.get("resolution") or "").startswith("fixed"):
+                        notify.event("fixed", r, r["resolution"])
+                for r in escalated:
+                    notify.event("escalated", r, r.get("resolution") or "")
                 # Triage new incidents first, then older ones still waiting (e.g. over last sweep's budget).
                 pending = new_ids + [r["id"] for r in store.list_incidents(0)
                                      if r["status"] == "open" and r["id"] not in new_ids and not r["summary"]]
                 for iid in pending[:MAX_TRIAGE]:
                     triage(graph, iid)
                     stats["triaged"] += 1
-                if escalated:
-                    log.warning("escalated incidents (fix did not clear condition): %s", escalated)
                 store.sweep_finished(sid, **stats)
                 log.info("sweep %s: %s", sid, stats)
                 return stats
@@ -1526,6 +1646,79 @@ data:
                 raise
             finally:
                 store.unlock(lock_conn)
+  notify.py: |
+    """Approval and remediation notifications to Slack (incoming webhook). Approve/reject stays in the
+    authenticated dashboard; messages link to it.
+
+      SLACK_WEBHOOK_URL   incoming-webhook URL (Secret agent-secrets); unset = notifications off
+      DASHBOARD_URL       base URL people use to open the dashboard (e.g. via port-forward/ingress)
+
+    Posting never blocks or breaks the pilot: it runs on a daemon thread and failures are only logged.
+    """
+    import json
+    import logging
+    import os
+    import threading
+    import urllib.request
+
+    log = logging.getLogger("aiops.notify")
+    WEBHOOK = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
+    DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "").rstrip("/")
+
+    HEADLINES = {
+        "approval_required": ":raised_hand: Approval needed",
+        "auto_scheduled": ":hourglass_flowing_sand: Auto-remediation scheduled",
+        "auto_executed": ":robot_face: Auto-remediation executed",
+        "approved": ":white_check_mark: Remediation approved and executed",
+        "rejected": ":no_entry: Remediation rejected",
+        "escalated": ":rotating_light: Escalated - needs a human",
+        "fixed": ":tada: Fixed",
+        "incident": ":warning: New critical incident",
+    }
+
+
+    def enabled():
+        return bool(WEBHOOK)
+
+
+    def _actions(inc):
+        pa = inc.get("proposed_action") or {}
+        return [f"`{a['tool']}({json.dumps(a.get('args', {}), sort_keys=True)})`" for a in pa.get("actions", [])]
+
+
+    def message(kind, inc, note=""):
+        """Slack mrkdwn text for an incident event (pure; unit-tested)."""
+        lines = [f"*{HEADLINES.get(kind, kind)}* - incident #{inc['id']} [{inc.get('severity', '?')}]"
+                 + (f" risk *{inc['risk']}*" if inc.get("risk") else ""),
+                 f"*{inc.get('title', '')}*  (cluster: {inc.get('cluster') or '-'})"]
+        acts = _actions(inc)
+        if acts:
+            lines.append("Action: " + ", ".join(acts))
+        if kind == "auto_scheduled" and inc.get("auto_execute_at"):
+            lines.append(f"Runs automatically at *{inc['auto_execute_at']}* unless someone vetoes it.")
+        summary = (inc.get("summary") or "").strip()
+        if summary:
+            lines.append("> " + summary[:400].replace("\n", "\n> "))
+        if note:
+            lines.append(note)
+        if DASHBOARD_URL:
+            lines.append(f"<{DASHBOARD_URL}/#incident-{inc['id']}|Open in the AI-ops dashboard>")
+        return "\n".join(lines)
+
+
+    def _post(payload):
+        try:
+            req = urllib.request.Request(WEBHOOK, data=json.dumps(payload).encode(),
+                                         headers={"content-type": "application/json"})
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception as e:  # noqa: BLE001 - notifications must never break remediation
+            log.warning("Slack notification failed: %s", type(e).__name__)
+
+
+    def event(kind, inc, note=""):
+        if not WEBHOOK or not inc:
+            return
+        threading.Thread(target=_post, args=({"text": message(kind, inc, note)},), daemon=True).start()
   policy.py: |
     """Guardrails evaluated for every write tool call BEFORE it can even ask for human approval.
 
@@ -1558,6 +1751,34 @@ data:
                     "customresourcedefinition", "mutatingwebhookconfiguration", "validatingwebhookconfiguration",
                     "namespace", "node", "persistentvolume", "storageclass", "networkpolicy"}
     MAX_NODE_POOL_STEP = 2
+
+    # ---- risk tiers for approve-by-timeout -------------------------------------------------------------
+    # AIOPS_AUTO_APPROVE=low: if EVERY action an incident's triage proposes is LOW risk, it runs after a veto
+    # window (AIOPS_VETO_MINUTES) unless a human rejects it first. MEDIUM/HIGH always need explicit approval.
+    AUTO_APPROVE = os.environ.get("AIOPS_AUTO_APPROVE", "off")   # off | low
+    VETO_MINUTES = int(os.environ.get("AIOPS_VETO_MINUTES", "10"))
+    RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+    def risk(tool, args=None):
+        """LOW = idempotent, self-healing, single workload; MEDIUM = shared component or spec change;
+        HIGH = creates/removes capacity or resources (and anything not classified)."""
+        args = args or {}
+        if tool in ("fleet_force_redeploy", "restart_deployment"):
+            return "low"
+        if tool == "downstream_rollout_restart":
+            return "low" if str(args.get("kind", "")).lower() == "deployment" else "medium"
+        if tool in ("restart_rancher_component", "mcp_patchKubernetesResource"):
+            return "medium"
+        return "high"
+
+
+    def max_risk(actions):
+        return max((risk(a["tool"], a.get("args")) for a in actions), key=RISK_ORDER.get, default="high")
+
+
+    def auto_approvable(actions):
+        return bool(actions) and MODE == "propose" and AUTO_APPROVE == "low" and max_risk(actions) == "low"
     # Never touched by downstream remediation: platform, Rancher, Fleet, Harvester, storage.
     PROTECTED_NS = re.compile(r"^(kube-.*|cattle-.*|fleet-.*|harvester-.*|longhorn-system|cert-manager|rancher-aiops)$")
 
@@ -1914,6 +2135,55 @@ data:
                   rancher_system_health, search_rancher_logs]
     WRITE_TOOLS = [fleet_force_redeploy, restart_rancher_component]
     ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
+  runbooks.py: |
+    """Remediation runbooks: per incident kind, the standard fix the triage agent should propose - and when
+    NOT to act. Injected into the triage prompt, so proposals are consistent and reviewable here in Git,
+    while the agent still decides from the evidence (e.g. never restart a workload for a config error).
+
+    Risk tiers come from policy.risk(): LOW actions are auto-approved after a veto window (when enabled),
+    MEDIUM/HIGH wait for explicit approval.
+    """
+    from app.rancher_tools import RESTARTABLE
+
+    RUNBOOKS = {
+        "gitrepo_failing": (
+            "If the GitRepo is Stalled or its last clone/poll failed for a transient reason (network timeout, "
+            "temporary Git outage), call fleet_force_redeploy for that GitRepo [LOW risk: runs automatically after "
+            "the veto window]. If the cause is wrong credentials, a missing branch/path or a bad repo URL, do NOT "
+            "redeploy - describe the manual fix."),
+        "bundle_not_ready": (
+            "Find which resource keeps the bundle NotReady (get_fleet_status, then inspect that workload). If the "
+            "workload fails transiently, propose the matching restart; if the Git content is wrong (bad image, bad "
+            "values), do not redeploy - recommend the change to make in Git."),
+        "system_pod_restarting": (
+            f"If a Rancher/Fleet controller in {sorted(n for s in RESTARTABLE.values() for n in s)} is degraded NOW "
+            "(not just restarted once and healthy since), propose restart_rancher_component [MEDIUM risk: needs "
+            "approval]. One restart followed by stable running needs no action. Never touch the rancher server."),
+        "system_pod_unhealthy": (
+            "Check rancher_system_health and search_rancher_logs. For a stuck restartable controller propose "
+            "restart_rancher_component [MEDIUM: needs approval]; otherwise recommend manual steps."),
+        "workload_unhealthy": (
+            "Read the failing pod's logs and events first (mcp_inspectPod, or downstream_get_pod_logs). Only for a "
+            "TRANSIENT failure (lost dependency now back, OOM after a spike, stuck rollout) propose "
+            "downstream_rollout_restart for the owning Deployment [LOW: runs after the veto window]. For "
+            "configuration errors (missing env var/Secret, bad image, bad command) do NOT restart: recommend the "
+            "fix, or propose mcp_patchKubernetesResource with the exact JSON patch only if you know the correct "
+            "value [MEDIUM: needs approval]. Never create Secrets or credentials."),
+        "cluster_unhealthy": (
+            "No automatic remediation: Rancher cannot act on a disconnected cluster. Give concrete recovery steps "
+            "(host/VM reachability, rke2/k3s service, cattle-cluster-agent logs, network path to Rancher)."),
+        "node_not_ready": (
+            "No automatic remediation. Recommend node checks (kubelet, disk/memory pressure, network) and whether "
+            "to cordon/drain - a human decides."),
+        "fleet_agent_stale": (
+            "No automatic remediation. Check the cluster's fleet-agent and its connectivity to Rancher; recommend "
+            "steps."),
+    }
+
+
+    def guidance(kind):
+        return RUNBOOKS.get(kind, "No standard remediation for this incident type: investigate and recommend steps; "
+                                  "only call a write tool if the evidence clearly shows it will fix the problem.")
   server.py: |
     """HTTP API around the graph, with a Postgres checkpointer - plus the AI-ops pilot.
 
@@ -1946,12 +2216,11 @@ data:
     from fastapi.responses import HTMLResponse
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langgraph.checkpoint.postgres import PostgresSaver
-    from langgraph.types import Command
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
     from pydantic import BaseModel
 
-    from app import monitor, policy, store
+    from app import actions, monitor, notify, policy, store
     from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
 
     log = logging.getLogger("aiops.server")
@@ -1974,6 +2243,16 @@ data:
             await asyncio.sleep(monitor.SWEEP_SECONDS)
 
 
+    async def _executor_loop():
+        """Run LOW-risk actions whose veto window has expired (claimed row-by-row, safe with replicas)."""
+        while True:
+            await asyncio.sleep(monitor.EXECUTOR_SECONDS)
+            try:
+                await asyncio.to_thread(monitor.execute_due, state["graph"])
+            except Exception:  # noqa: BLE001
+                log.exception("auto-remediation executor failed")
+
+
     @asynccontextmanager
     async def lifespan(_app):
         pool = ConnectionPool(DB_URI, max_size=10, open=True,
@@ -1982,11 +2261,12 @@ data:
         saver.setup()  # creates checkpoint tables on first start (idempotent)
         store.configure(pool)  # incident/audit tables (idempotent)
         state.update(pool=pool, graph=build_graph(checkpointer=saver))
-        task = asyncio.create_task(_monitor_loop()) if MONITOR else None
-        log.info("started: toolsets=%s mode=%s monitor=%s tools=%d", TOOLSETS, policy.MODE, MONITOR, len(ACTIVE_TOOLS))
+        tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
+        log.info("started: toolsets=%s mode=%s auto_approve=%s veto=%sm notify=%s monitor=%s tools=%d", TOOLSETS,
+                 policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(ACTIVE_TOOLS))
         yield
-        if task:
-            task.cancel()
+        for t in tasks:
+            t.cancel()
         pool.close()
 
 
@@ -2033,23 +2313,6 @@ data:
                 "metadata": {"thread_id": thread_id}, "tags": ["k8s-demo"]}
 
 
-    def _resume_and_audit(cfg, approve, by, incident_id=None):
-        """Resume a paused thread and write one audit row per write action it was waiting on."""
-        graph = state["graph"]
-        snap = graph.get_state(cfg)
-        if not snap.interrupts:
-            raise HTTPException(409, "nothing is awaiting approval on this thread")
-        actions = snap.interrupts[0].value.get("actions", [])
-        prior = len(snap.values.get("messages", []))
-        result = graph.invoke(Command(resume={"approve": approve}), cfg)
-        outputs = {m.name: _text(m) for m in result["messages"][prior:] if isinstance(m, ToolMessage)}
-        for a in actions:
-            store.record_action(a["tool"], a["args"], "approved" if approve else "rejected", decided_by=by,
-                                result=outputs.get(a["tool"], ""), incident_id=incident_id,
-                                thread_id=cfg["configurable"]["thread_id"])
-        return result, prior
-
-
     @app.post("/chat")
     def chat(body: ChatIn):
         graph, cfg = state["graph"], _cfg(body.thread_id)
@@ -2061,7 +2324,10 @@ data:
     @app.post("/resume")
     def resume(body: ResumeIn):
         cfg = _cfg(body.thread_id)
-        result, prior = _resume_and_audit(cfg, body.approve, by="api:/resume")
+        try:
+            result, prior, _, _ = actions.resume_and_audit(state["graph"], cfg, body.approve, by="api:/resume")
+        except actions.NothingPending as e:
+            raise HTTPException(409, str(e)) from e
         return _summarize(result, cfg, prior)
 
 
@@ -2107,6 +2373,7 @@ data:
                 "write_tools": sorted(WRITE_NAMES) if policy.MODE != "observe" else [],
                 "tools": sorted(t.name for t in ACTIVE_TOOLS),
                 "cooldown_minutes": policy.COOLDOWN_MINUTES, "max_actions_per_hour": policy.MAX_ACTIONS_PER_HOUR,
+                "auto_approve": policy.AUTO_APPROVE, "veto_minutes": policy.VETO_MINUTES, "notify": notify.enabled(),
                 "last_sweep": store.last_sweep(), "pod": os.environ.get("HOSTNAME")}
 
 
@@ -2132,26 +2399,21 @@ data:
     @app.post("/api/incidents/{incident_id}/decision")
     def api_decision(incident_id: int, body: DecisionIn, x_aiops_token: str = Header(default="")):
         _authz(x_aiops_token)
-        inc = store.get(incident_id)
-        if not inc or inc["status"] != "awaiting_approval":
-            raise HTTPException(409, "incident is not awaiting approval")
-        cfg = monitor.config(inc["thread_id"], inc)
-        result, _ = _resume_and_audit(cfg, body.approve, by=body.by.strip()[:80] or "unknown", incident_id=incident_id)
-        final = next((_text(m) for m in reversed(result["messages"]) if isinstance(m, AIMessage) and _text(m)), "")
-        if body.approve:
-            store.set_status(incident_id, "verifying", summary=f"{inc['summary']}\n\nAFTER APPROVAL ({body.by}): {final}",
-                             verify_sweeps=0)
-            store._q("UPDATE aiops_incidents SET action_at=now() WHERE id=%s", (incident_id,))
-        else:
-            store.set_status(incident_id, "triaged", summary=f"{inc['summary']}\n\nREJECTED by {body.by}: {final}")
-        return store.get(incident_id)
+        # Atomic claim: a human decision and the veto-window executor can never both act on one incident.
+        inc = store.claim(incident_id, ("awaiting_approval", "auto_pending"))
+        if not inc:
+            raise HTTPException(409, "incident is not waiting for a decision (already decided or executed)")
+        who = body.by.strip()[:80] or "unknown"
+        if inc.get("auto_execute_at") and not body.approve:
+            who = f"{who} (veto)"
+        return monitor.execute(state["graph"], inc, body.approve, by=who)
 
 
     @app.post("/api/incidents/{incident_id}/retriage")
     def api_retriage(incident_id: int, x_aiops_token: str = Header(default="")):
         _authz(x_aiops_token)
         inc = store.get(incident_id)
-        if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "verifying"):
+        if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
             raise HTTPException(409, "incident cannot be re-triaged in its current state")
         monitor.triage(state["graph"], incident_id)
         return store.get(incident_id)
@@ -2164,8 +2426,9 @@ data:
 
     Incident status lifecycle:
       open -> triaging -> triaged                       (root cause written, no action proposed)
-                       -> awaiting_approval -> verifying -> resolved (fixed) | escalated (still failing)
-                                            -> triaged   (rejected by a human)
+                       -> awaiting_approval -> executing -> verifying -> resolved (fixed) | escalated (still failing)
+                       -> auto_pending (LOW risk, veto window) -> executing -> verifying -> ...
+                          awaiting_approval / auto_pending --reject/veto--> triaged
       any active status -> resolved                     (condition cleared on its own)
     """
     import json
@@ -2192,6 +2455,9 @@ data:
     );
     CREATE UNIQUE INDEX IF NOT EXISTS aiops_incidents_active_fp
       ON aiops_incidents (fingerprint) WHERE resolved_at IS NULL;
+    ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS risk TEXT;
+    ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_execute_at TIMESTAMPTZ;
+    ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_executed BOOLEAN NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS aiops_actions (
       id          BIGSERIAL PRIMARY KEY,
       at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -2238,7 +2504,7 @@ data:
     # ---------------------------------------------------------------- incidents
     def reconcile(findings):
         """Upsert this sweep's findings; resolve active incidents whose finding is gone.
-        Returns (new_incident_ids, resolved_count)."""
+        Returns (new_incident_ids, resolved_incident_rows)."""
         new_ids = []
         seen = set()
         for f in findings:
@@ -2253,23 +2519,38 @@ data:
                          (f["fingerprint"], f["kind"], f["severity"], f.get("cluster"), f["title"],
                           json.dumps(f["evidence"], default=str)), one=True)
                 new_ids.append(row["id"])
-        resolved = 0
-        for inc in _q(f"SELECT id, fingerprint, status FROM aiops_incidents WHERE {ACTIVE}"):
+        resolved = []
+        for inc in _q(f"SELECT id, fingerprint, status, auto_executed FROM aiops_incidents WHERE {ACTIVE}"):
             if inc["fingerprint"] not in seen:
-                why = "fixed after approved remediation" if inc["status"] == "verifying" else "condition cleared"
-                _q("UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s WHERE id=%s",
-                   (why, inc["id"]))
-                resolved += 1
+                if inc["status"] == "executing":
+                    continue  # an action is running right now; let it finish and record its outcome
+                why = ("condition cleared" if inc["status"] != "verifying" else
+                       "fixed by automatic remediation" if inc["auto_executed"] else "fixed after approved remediation")
+                resolved.append(_q("""UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s
+                                      WHERE id=%s RETURNING *""", (why, inc["id"]), one=True))
         return new_ids, resolved
+
+
+    def claim(incident_id, from_statuses):
+        """Atomically move an incident to 'executing' if it is still in one of from_statuses (human approve vs.
+        veto-timer races, several replicas). Returns the row, or None if someone else got there first."""
+        return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id=%s AND status = ANY(%s) AND {ACTIVE}
+                      RETURNING *""", (incident_id, list(from_statuses)), one=True)
+
+
+    def claim_due_auto():
+        """Claim every auto_pending incident whose veto window has expired."""
+        return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id IN (
+                        SELECT id FROM aiops_incidents WHERE status='auto_pending' AND auto_execute_at <= now() AND {ACTIVE}
+                        FOR UPDATE SKIP LOCKED) RETURNING *""")
 
 
     def tick_verifying(max_sweeps):
         """Incidents still failing after an approved fix: escalate after max_sweeps checks."""
         _q(f"UPDATE aiops_incidents SET verify_sweeps = verify_sweeps + 1 WHERE status='verifying' AND {ACTIVE}")
-        rows = _q(f"""UPDATE aiops_incidents SET status='escalated',
+        return _q(f"""UPDATE aiops_incidents SET status='escalated',
                       resolution='remediation did not clear the condition - needs a human'
-                      WHERE status='verifying' AND verify_sweeps >= %s AND {ACTIVE} RETURNING id""", (max_sweeps,))
-        return [r["id"] for r in rows]
+                      WHERE status='verifying' AND verify_sweeps >= %s AND {ACTIVE} RETURNING *""", (max_sweeps,))
 
 
     def set_status(incident_id, status, **fields):
@@ -2413,11 +2694,27 @@ metadata:
     aiops/source: fleet/render.yaml
 data:
   MODEL: google_genai:gemini-3.8-flash
-  TOOLSETS: rancher,appco
+  TOOLSETS: rancher,downstream,rancher_mcp,appco
   AIOPS_MONITOR: '1'
   AIOPS_MODE: propose
   AIOPS_SWEEP_SECONDS: '300'
+  AIOPS_AUTO_APPROVE: low
+  AIOPS_VETO_MINUTES: '10'
+  DASHBOARD_URL: http://127.0.0.1:8001
   LANGSMITH_TRACING: 'true'
   LANGSMITH_PROJECT: rancher-aiops
   LANGSMITH_ENDPOINT: https://apac.api.smith.langchain.com
   RANCHER_URL: https://rancher.hb.lab
+  RANCHER_CA_PEM: |
+    -----BEGIN CERTIFICATE-----
+    MIIBvjCCAWOgAwIBAgIBADAKBggqhkjOPQQDAjBGMRwwGgYDVQQKExNkeW5hbWlj
+    bGlzdGVuZXItb3JnMSYwJAYDVQQDDB1keW5hbWljbGlzdGVuZXItY2FAMTc4Mzc5
+    MDQxODAeFw0yNjA3MTExNjIwMThaFw0zNjA3MDgxNjIwMThaMEYxHDAaBgNVBAoT
+    E2R5bmFtaWNsaXN0ZW5lci1vcmcxJjAkBgNVBAMMHWR5bmFtaWNsaXN0ZW5lci1j
+    YUAxNzgzNzkwNDE4MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFVCMLHl1FTrQ
+    PraPsWZGmfnggeLGKSUgm1FDJNGj8kOksANVPnQKC5OHAOFpgdZPs4NyK3f1GiMr
+    e3VaO9DYpqNCMEAwDgYDVR0PAQH/BAQDAgKkMA8GA1UdEwEB/wQFMAMBAf8wHQYD
+    VR0OBBYEFGpiZekRl+3A47OdC0mD/b4puvSXMAoGCCqGSM49BAMCA0kAMEYCIQDc
+    waj3TUUkAgwhDjjCx1qR+QdkMeKlhxpaXS9a3r4JEAIhAMlDKe1S4CY24c7WoTzK
+    lEVTftIevGX9IxL2kHAtIKE0
+    -----END CERTIFICATE-----

@@ -29,12 +29,11 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel
 
-from app import monitor, policy, store
+from app import actions, monitor, notify, policy, store
 from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
 
 log = logging.getLogger("aiops.server")
@@ -57,6 +56,16 @@ async def _monitor_loop():
         await asyncio.sleep(monitor.SWEEP_SECONDS)
 
 
+async def _executor_loop():
+    """Run LOW-risk actions whose veto window has expired (claimed row-by-row, safe with replicas)."""
+    while True:
+        await asyncio.sleep(monitor.EXECUTOR_SECONDS)
+        try:
+            await asyncio.to_thread(monitor.execute_due, state["graph"])
+        except Exception:  # noqa: BLE001
+            log.exception("auto-remediation executor failed")
+
+
 @asynccontextmanager
 async def lifespan(_app):
     pool = ConnectionPool(DB_URI, max_size=10, open=True,
@@ -65,11 +74,12 @@ async def lifespan(_app):
     saver.setup()  # creates checkpoint tables on first start (idempotent)
     store.configure(pool)  # incident/audit tables (idempotent)
     state.update(pool=pool, graph=build_graph(checkpointer=saver))
-    task = asyncio.create_task(_monitor_loop()) if MONITOR else None
-    log.info("started: toolsets=%s mode=%s monitor=%s tools=%d", TOOLSETS, policy.MODE, MONITOR, len(ACTIVE_TOOLS))
+    tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
+    log.info("started: toolsets=%s mode=%s auto_approve=%s veto=%sm notify=%s monitor=%s tools=%d", TOOLSETS,
+             policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(ACTIVE_TOOLS))
     yield
-    if task:
-        task.cancel()
+    for t in tasks:
+        t.cancel()
     pool.close()
 
 
@@ -116,23 +126,6 @@ def _cfg(thread_id):
             "metadata": {"thread_id": thread_id}, "tags": ["k8s-demo"]}
 
 
-def _resume_and_audit(cfg, approve, by, incident_id=None):
-    """Resume a paused thread and write one audit row per write action it was waiting on."""
-    graph = state["graph"]
-    snap = graph.get_state(cfg)
-    if not snap.interrupts:
-        raise HTTPException(409, "nothing is awaiting approval on this thread")
-    actions = snap.interrupts[0].value.get("actions", [])
-    prior = len(snap.values.get("messages", []))
-    result = graph.invoke(Command(resume={"approve": approve}), cfg)
-    outputs = {m.name: _text(m) for m in result["messages"][prior:] if isinstance(m, ToolMessage)}
-    for a in actions:
-        store.record_action(a["tool"], a["args"], "approved" if approve else "rejected", decided_by=by,
-                            result=outputs.get(a["tool"], ""), incident_id=incident_id,
-                            thread_id=cfg["configurable"]["thread_id"])
-    return result, prior
-
-
 @app.post("/chat")
 def chat(body: ChatIn):
     graph, cfg = state["graph"], _cfg(body.thread_id)
@@ -144,7 +137,10 @@ def chat(body: ChatIn):
 @app.post("/resume")
 def resume(body: ResumeIn):
     cfg = _cfg(body.thread_id)
-    result, prior = _resume_and_audit(cfg, body.approve, by="api:/resume")
+    try:
+        result, prior, _, _ = actions.resume_and_audit(state["graph"], cfg, body.approve, by="api:/resume")
+    except actions.NothingPending as e:
+        raise HTTPException(409, str(e)) from e
     return _summarize(result, cfg, prior)
 
 
@@ -190,6 +186,7 @@ def api_status():
             "write_tools": sorted(WRITE_NAMES) if policy.MODE != "observe" else [],
             "tools": sorted(t.name for t in ACTIVE_TOOLS),
             "cooldown_minutes": policy.COOLDOWN_MINUTES, "max_actions_per_hour": policy.MAX_ACTIONS_PER_HOUR,
+            "auto_approve": policy.AUTO_APPROVE, "veto_minutes": policy.VETO_MINUTES, "notify": notify.enabled(),
             "last_sweep": store.last_sweep(), "pod": os.environ.get("HOSTNAME")}
 
 
@@ -215,26 +212,21 @@ def api_sweep(x_aiops_token: str = Header(default="")):
 @app.post("/api/incidents/{incident_id}/decision")
 def api_decision(incident_id: int, body: DecisionIn, x_aiops_token: str = Header(default="")):
     _authz(x_aiops_token)
-    inc = store.get(incident_id)
-    if not inc or inc["status"] != "awaiting_approval":
-        raise HTTPException(409, "incident is not awaiting approval")
-    cfg = monitor.config(inc["thread_id"], inc)
-    result, _ = _resume_and_audit(cfg, body.approve, by=body.by.strip()[:80] or "unknown", incident_id=incident_id)
-    final = next((_text(m) for m in reversed(result["messages"]) if isinstance(m, AIMessage) and _text(m)), "")
-    if body.approve:
-        store.set_status(incident_id, "verifying", summary=f"{inc['summary']}\n\nAFTER APPROVAL ({body.by}): {final}",
-                         verify_sweeps=0)
-        store._q("UPDATE aiops_incidents SET action_at=now() WHERE id=%s", (incident_id,))
-    else:
-        store.set_status(incident_id, "triaged", summary=f"{inc['summary']}\n\nREJECTED by {body.by}: {final}")
-    return store.get(incident_id)
+    # Atomic claim: a human decision and the veto-window executor can never both act on one incident.
+    inc = store.claim(incident_id, ("awaiting_approval", "auto_pending"))
+    if not inc:
+        raise HTTPException(409, "incident is not waiting for a decision (already decided or executed)")
+    who = body.by.strip()[:80] or "unknown"
+    if inc.get("auto_execute_at") and not body.approve:
+        who = f"{who} (veto)"
+    return monitor.execute(state["graph"], inc, body.approve, by=who)
 
 
 @app.post("/api/incidents/{incident_id}/retriage")
 def api_retriage(incident_id: int, x_aiops_token: str = Header(default="")):
     _authz(x_aiops_token)
     inc = store.get(incident_id)
-    if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "verifying"):
+    if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
         raise HTTPException(409, "incident cannot be re-triaged in its current state")
     monitor.triage(state["graph"], incident_id)
     return store.get(incident_id)

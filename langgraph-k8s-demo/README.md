@@ -143,6 +143,34 @@ Guardrails (`app/policy.py`), checked **before** a write can reach the approval 
 30 min cooldown per identical action | 5 approved actions/hour. Every approve/reject/block is in
 `aiops_actions` with who, when, tool, args and result.
 
+### Automatic remediation with approvals (tiered, approve-by-timeout)
+
+```
+new incident -> triage with the incident's RUNBOOK (app/runbooks.py) -> agent proposes a fix (or explains why none)
+   -> policy.check (allowlist, protected ns, kinds, cooldown, budget) -> risk tier (policy.risk)
+      LOW    -> auto_pending: runs at the veto deadline (AIOPS_VETO_MINUTES, 10) unless vetoed;  [Approve now] [Veto]
+      MEDIUM -> awaiting_approval (human)          HIGH -> awaiting_approval (human)
+   -> executing (atomic claim: a human and the timer can never both act) -> policy re-checked at execution
+   -> verifying -> resolved ("fixed by automatic remediation" / "fixed after approved remediation")
+               -> escalated after 3 sweeps still failing (no further automatic action)
+```
+
+| Tier | Actions |
+|---|---|
+| LOW (auto after veto window) | `fleet_force_redeploy`, `restart_deployment`, `downstream_rollout_restart` of a Deployment (app namespaces only) |
+| MEDIUM (approval) | `restart_rancher_component`, `mcp_patchKubernetesResource`, rollout restart of StatefulSet/DaemonSet |
+| HIGH (approval) | `mcp_createKubernetesResource`, `mcp_createProject`, node-pool scaling, cluster provisioning, anything unclassified |
+
+- Runbooks keep proposals consistent and say when **not** to act (e.g. never restart for a config error; no
+  automatic action for a disconnected cluster or NotReady node).
+- `AIOPS_AUTO_APPROVE=off` makes every action wait for a human; `AIOPS_MODE=observe` disables remediation.
+  If the kill switch flips during a veto window, the action is blocked at execution and the incident escalates.
+- **Slack** (`app/notify.py`): approval needed, auto-action scheduled (with deadline), auto-executed, approved/
+  rejected/vetoed, escalated, fixed - each with a link to `DASHBOARD_URL/#incident-<id>` (deep-links open the
+  card). Add the incoming-webhook URL: `echo 'SLACK_WEBHOOK_URL=https://hooks.slack.com/...' >> .env &&
+  ./scripts/bootstrap-fleet-secrets.sh rancher-aiops`. Approve/veto stays in the token-protected dashboard.
+- Every decision (human, `auto (no veto within 10m)`, or policy block) is in the audit log.
+
 ### Operate it
 ```bash
 export KUBECONFIG=~/.kube/rancher-local.yaml
