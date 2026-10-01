@@ -4,7 +4,9 @@
 #                 get   the single "server-version" setting (resourceNames), nothing else in settings
 #   system ns     read  pods in cattle-system, cattle-fleet-system, cattle-fleet-local-system
 #   cattle-system get   pods/log  (search_rancher_logs; logs are redacted in the tool)
-#   fleet-* ns    patch gitrepos  (fleet_force_redeploy - the one write tool, approval-gated)
+#   fleet-* ns    patch gitrepos  (fleet_force_redeploy - approval-gated)
+#   cattle-system, cattle-fleet-system  patch 5 named controller Deployments (restart_rancher_component,
+#                 approval-gated; resourceNames excludes the rancher server Deployment itself)
 # Not granted: secrets, tokens, users, cloud credentials, cluster registration tokens, or any
 # create/delete. A Rancher admin kubeconfig is only used by the human running deploy-rancher.sh.
 apiVersion: v1
@@ -107,4 +109,26 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: {name: rancher-aiops-fleet-redeploy, namespace: fleet-default}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-fleet-redeploy}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rancher-aiops-component-restart
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["rancher-webhook", "system-upgrade-controller", "fleet-controller", "gitjob", "helmops"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-component-restart, namespace: cattle-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-component-restart}
+subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: rancher-aiops-component-restart, namespace: cattle-fleet-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rancher-aiops-component-restart}
 subjects: [{kind: ServiceAccount, name: cluster-ops-agent, namespace: rancher-aiops}]

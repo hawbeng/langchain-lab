@@ -16,7 +16,8 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
-from app.toolsets import ALL_TOOLS, WRITE_TOOLS  # chosen by TOOLSETS (k8s, rancher)
+from app import policy
+from app.toolsets import ALL_TOOLS, WRITE_TOOLS  # chosen by TOOLSETS (k8s, rancher, downstream)
 
 SYSTEM = (
     "You are an operations assistant for a SUSE Rancher lab (Rancher Manager, RKE2, Harvester, Fleet). "
@@ -35,8 +36,10 @@ SYSTEM = (
 # Model-specific additions, e.g. "/no_think" to turn off Qwen3 thinking mode on local models.
 SYSTEM_EXTRA = os.environ.get("SYSTEM_PROMPT_EXTRA", "")
 
-TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 WRITE_NAMES = {t.name for t in WRITE_TOOLS}
+# observe mode: the model is never even offered a write tool
+ACTIVE_TOOLS = [t for t in ALL_TOOLS if policy.MODE != "observe" or t.name not in WRITE_NAMES]
+TOOLS_BY_NAME = {t.name: t for t in ACTIVE_TOOLS}
 
 
 def default_model():
@@ -46,14 +49,17 @@ def default_model():
 
 
 def build_graph(checkpointer=None, model=None):
-    llm = (model or default_model()).bind_tools(ALL_TOOLS)
+    llm = (model or default_model()).bind_tools(ACTIVE_TOOLS)
 
     def agent(state: MessagesState):
         return {"messages": [llm.invoke([SystemMessage(f"{SYSTEM} {SYSTEM_EXTRA}".strip()), *state["messages"]])]}
 
     def tools(state: MessagesState):
         calls = state["messages"][-1].tool_calls
-        writes = [c for c in calls if c["name"] in WRITE_NAMES]
+        # Policy first: a blocked write never reaches the approval queue.
+        blocked = {c["id"]: r for c in calls if c["name"] in WRITE_NAMES
+                   for r in [policy.check(c["name"], c["args"])] if r}
+        writes = [c for c in calls if c["name"] in WRITE_NAMES and c["id"] not in blocked]
         approved = True
         if writes:
             # Pause here. Nothing has executed yet, so re-running this node on resume is safe.
@@ -65,7 +71,11 @@ def build_graph(checkpointer=None, model=None):
 
         out = []
         for c in calls:
-            if c["name"] in WRITE_NAMES and not approved:
+            if c["id"] in blocked:
+                result = f"BLOCKED by policy: {blocked[c['id']]}. Do not retry; recommend a manual fix instead."
+            elif c["name"] not in TOOLS_BY_NAME:
+                result = f"ERROR: tool {c['name']} is not available"
+            elif c["name"] in WRITE_NAMES and not approved:
                 result = "REJECTED by human reviewer. Do not retry; explain what you would have done."
             else:
                 try:

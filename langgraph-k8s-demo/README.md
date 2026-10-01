@@ -18,6 +18,8 @@ approval gating.
 | Path | What it is |
 |---|---|
 | `app/graph.py` | Explicit `StateGraph`: agent node, tools node with `interrupt()` on write tools |
+| `app/checks.py`, `app/monitor.py`, `app/store.py`, `app/policy.py`, `app/dashboard.html` | AI-ops pilot: detectors, sweep/triage loop, incident store + audit, guardrails, UI (see Pilot) |
+| `app/downstream_tools.py` | Drill into workloads inside managed clusters via Rancher's proxy (restricted user token) |
 | `app/toolsets.py` | Picks tools via `TOOLSETS` (`k8s` default, `rancher`); same graph for both |
 | `app/rancher_tools.py` | Rancher Manager AI-ops tools (see below) |
 | `app/k8s_tools.py` | `list_nodes`, `list_pods`, `get_warning_events`, `get_pod_logs` (read, secrets redacted) · `restart_deployment` (write) |
@@ -77,7 +79,7 @@ resources there, so the agent sees the whole estate with **no Rancher user token
 | `list_managed_clusters` | `clusters.management.cattle.io` + Fleet agents | Which clusters are unhealthy, capacity, stale Fleet agents |
 | `get_cluster_details` | management + provisioning conditions | *Why* a cluster is down, since when |
 | `list_cluster_nodes` | `nodes.management.cattle.io` | Node roles/readiness (last-known if disconnected) |
-| `get_fleet_status` | GitRepos, bundles, Fleet clusters | GitOps health; flags STALE agents whose "ready" can't be trusted |
+| `get_fleet_status` | GitRepos, bundles, Fleet clusters | GitOps health; flags STALE agents (no check-in for 35 min) whose "ready" can't be trusted |
 | `rancher_system_health` | server-version, `cattle-*` pods | Is Rancher itself healthy; restart reasons |
 | `search_rancher_logs` | Rancher server logs | Evidence; repeats collapsed (9k lines -> 3), secrets redacted |
 | `fleet_force_redeploy` **(write)** | patch GitRepo `forceSyncGeneration` | Approval-gated re-sync |
@@ -102,6 +104,68 @@ drill-down (workloads inside a downstream cluster) would add a scoped identity p
 agent per cluster behind a supervisor.
 Tear down (RoleBindings in `cattle-*`/`fleet-*` go with `kubectl delete -f`):
 `kubectl delete -f k8s/rancher/10-rbac.yaml` (also removes the namespace, Postgres and agent).
+
+## Pilot: agentic AI ops for the Rancher lab (monitor -> triage -> propose -> approve -> verify)
+
+The Rancher deployment runs as a **pilot**: it watches the estate on its own, opens incidents,
+has the agent investigate them, and proposes fixes that wait for a human. Mode: **propose + approve**.
+
+```
+every 5 min   checks.py (deterministic, no LLM)  --findings-->  store.py (Postgres, dedupe by fingerprint)
+                                                                   | new incident only (max 3 per sweep)
+                                                                   v
+              monitor.triage: agent thread incident-<id>: ROOT CAUSE / IMPACT / RECOMMENDED FIX
+                                                                   | write tool called?
+                                   policy.py: allowlist, protected ns, cooldown, hourly budget
+                                                                   v
+              dashboard: awaiting_approval --approve--> verifying --condition clears--> resolved
+                                          \--reject--> triaged      \--3 sweeps still failing--> escalated
+```
+
+| Detector (`app/checks.py`) | Severity | Notes |
+|---|---|---|
+| `cluster_unhealthy` | critical | Ready/Connected false; suppresses symptoms (stale Fleet, nodes) of that cluster |
+| `node_not_ready` | critical | connected clusters only |
+| `fleet_agent_stale` | warning | connected cluster whose Fleet agent missed two check-ins (35 min) |
+| `gitrepo_failing` / `bundle_not_ready` | warning | Fleet GitRepo not Ready/Stalled; bundle not ready everywhere |
+| `system_pod_unhealthy` / `system_pod_restarting` | critical / warning | Rancher + Fleet controllers; restart = last 15 min, auto-resolves |
+| `workload_unhealthy` | warning | downstream toolset only: CrashLoop/ImagePull/config errors/Pending>10m, per workload |
+
+| Remediation (all approval-gated) | Scope |
+|---|---|
+| `fleet_force_redeploy` | GitRepos in `fleet-*` |
+| `restart_rancher_component` | `rancher-webhook`, `system-upgrade-controller`, `fleet-controller`, `gitjob`, `helmops` (RBAC `resourceNames`; never the Rancher server) |
+| `downstream_rollout_restart` | Deployments/StatefulSets/DaemonSets in app namespaces; policy refuses `kube-*`, `cattle-*`, `fleet-*`, `harvester-*`, `longhorn-system`, `cert-manager` |
+
+Guardrails (`app/policy.py`), checked **before** a write can reach the approval queue, each block audited:
+`AIOPS_MODE=observe` (no write tools offered at all) | allowlist | protected namespaces |
+30 min cooldown per identical action | 5 approved actions/hour. Every approve/reject/block is in
+`aiops_actions` with who, when, tool, args and result.
+
+### Operate it
+```bash
+export KUBECONFIG=~/.kube/rancher-local.yaml
+./scripts/deploy-rancher.sh                                   # monitor on, mode=propose
+kubectl -n rancher-aiops port-forward svc/cluster-ops-agent 8001:80   # dashboard: http://127.0.0.1:8001/
+kubectl -n rancher-aiops get secret agent-llm -o jsonpath='{.data.DASHBOARD_TOKEN}' | base64 --decode
+kubectl -n rancher-aiops logs deploy/cluster-ops-agent -c agent | grep aiops   # sweep log
+AIOPS_MODE=observe ./scripts/deploy-rancher.sh                # kill switch: no remediation at all
+```
+LangSmith: every triage is traced with tags `aiops`, `incident-<id>` and the incident kind.
+
+### Enable downstream drill-down (restricted Rancher user - you create it)
+1. `k8s/rancher/20-roletemplate.yaml` (applied by the deploy script) adds the cluster role **AIOps Responder**.
+2. Rancher UI -> Users & Authentication -> Create user `aiops-responder` (Global role: **User-Base** only).
+3. For each cluster to watch: Cluster Management -> cluster -> Members -> Add `aiops-responder` as **AIOps Responder**.
+4. Log in as `aiops-responder` -> Account & API Keys -> Create key (no scope, set an expiry) -> copy the bearer token.
+5. `echo 'AIOPS_RANCHER_TOKEN=token-xxxxx:yyyy' >> .env && ./scripts/deploy-rancher.sh` -> toolsets become `rancher,downstream`.
+The agent then sees only what that user is bound to, cluster by cluster; Rancher enforces it.
+
+### Known pilot limits
+No SSO on the dashboard (shared token, reach via port-forward) | code via ConfigMap + pip at start
+(build an image for production) | single agent replica (the sweep lock already supports more) |
+host-level problems (e.g. a powered-off node) are diagnosed, not fixed | detectors are rule-based -
+new failure modes need a new detector (or the agent's free-form chat).
 
 ## Mac overlay: local model on Apple Silicon (k3s + Ollama + LiteLLM)
 

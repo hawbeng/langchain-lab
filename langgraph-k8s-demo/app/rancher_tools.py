@@ -17,7 +17,11 @@ from app.k8s_tools import _SECRET_RE
 
 MOCK = os.environ.get("K8S_MOCK") == "1"
 SYSTEM_NAMESPACES = ["cattle-system", "cattle-fleet-system", "cattle-fleet-local-system"]
-STALE_AFTER = dt.timedelta(minutes=15)
+# Fleet agents check in about every 15 min; stale = missed two check-ins (avoids flapping).
+STALE_AFTER = dt.timedelta(minutes=35)
+# Controllers the agent may propose to restart (RBAC resourceNames match). Never rancher itself.
+RESTARTABLE = {"cattle-system": {"rancher-webhook", "system-upgrade-controller"},
+               "cattle-fleet-system": {"fleet-controller", "gitjob", "helmops"}}
 _LOG_TS = re.compile(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)\s*")  # Rancher log line prefix
 MGMT, PROV, FLEET = ("management.cattle.io", "v3"), ("provisioning.cattle.io", "v1"), ("fleet.cattle.io", "v1alpha1")
 _api = {}
@@ -290,7 +294,25 @@ def fleet_force_redeploy(gitrepo: str, namespace: str) -> str:
     return f"gitrepo {namespace}/{gitrepo} forceSyncGeneration {gen} -> {gen + 1}; Fleet will re-sync and redeploy its bundles"
 
 
+@tool
+def restart_rancher_component(namespace: str, deployment: str) -> str:
+    """Rollout-restart a Rancher/Fleet controller Deployment on the management cluster. WRITE action:
+    requires human approval. Allowed: cattle-system/{rancher-webhook, system-upgrade-controller},
+    cattle-fleet-system/{fleet-controller, gitjob, helmops}. The Rancher server itself is never restarted."""
+    if deployment not in RESTARTABLE.get(namespace, set()):
+        raise ValueError(f"{namespace}/{deployment} is not restartable by the agent; allowed: {RESTARTABLE}")
+    if MOCK:
+        return f"{namespace}/{deployment} restarted"
+    from kubernetes import client
+
+    _clients()
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    client.AppsV1Api().patch_namespaced_deployment(deployment, namespace, {"spec": {"template": {"metadata": {
+        "annotations": {"kubectl.kubernetes.io/restartedAt": now}}}}})
+    return f"{namespace}/{deployment} rollout restart at {now}"
+
+
 READ_TOOLS = [list_managed_clusters, get_cluster_details, list_cluster_nodes, get_fleet_status,
               rancher_system_health, search_rancher_logs]
-WRITE_TOOLS = [fleet_force_redeploy]
+WRITE_TOOLS = [fleet_force_redeploy, restart_rancher_component]
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
