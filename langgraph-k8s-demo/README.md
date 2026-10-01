@@ -280,7 +280,8 @@ Rancher Fleet watches this repo and keeps both deployments in sync with `main`, 
 | GitRepo (on Rancher local) | Workspace | Path | Target | Bundle contents |
 |---|---|---|---|---|
 | `langchain-lab-pilot` | `fleet-local` | `fleet/aiops-pilot` | Rancher local cluster | AI-ops pilot: RBAC + RoleTemplate, MCP NetworkPolicy, Postgres, agent |
-| `langchain-lab-demo` | `fleet-default` | `fleet/demo` | harvester-01 (`c-j45lr`) | Interview demo: agent, Postgres, demo workloads |
+| `langchain-lab-demo` | `fleet-default` | `fleet/demo` | harvester-01 (`c-j45lr`) | Interview demo: agent, Postgres, `web` |
+| (same GitRepo, 2nd path) | `fleet-default` | `fleet/demo-faults` | harvester-01 | The deliberately broken `payments-api` (NotReady by design) |
 
 - **What is in Git**: `fleet/<bundle>/manifests.yaml` is **generated** by `scripts/render_fleet.py` from `k8s/`,
   `app/` (as ConfigMap `agent-code`) and the non-secret settings in `fleet/render.yaml` (ConfigMap `agent-config`:
@@ -290,7 +291,12 @@ Rancher Fleet watches this repo and keeps both deployments in sync with `main`, 
   once per cluster by `scripts/bootstrap-fleet-secrets.sh <namespace>` (copied from the old script-managed Secret,
   never decoded, or from `.env`). Rotate a key by re-running it.
 - **Repo access**: a read-only SSH deploy key scoped to this repo (`scripts/setup-fleet.sh`; private key only in
-  Secret `langchain-lab-git` in `fleet-local`/`fleet-default`).
+  Secret `langchain-lab-git` in `fleet-local`/`fleet-default`), cloned over **SSH port 443** (`ssh.github.com`):
+  port 22 timed out intermittently in this lab - the pilot caught it as a `gitrepo_failing` incident.
+- **Broken on purpose**: `demo-faults` stays NotReady because `payments-api` never becomes Available (Fleet counts
+  available replicas; `ignore.conditions` cannot hide that). It carries the bundle label
+  `aiops.lab/expected-unhealthy=true`, which the pilot's detectors honour, so the demo bundle and the pilot's
+  incident list reflect real health only.
 - **Drift**: `correctDrift` is on; `fleet.yaml` `comparePatches` ignore `restartedAt`, so an approved restart by
   the agent (or `demo.sh`) is not reverted. `helm.takeOwnership` adopted the resources first created by the scripts.
 - The pilot's own `gitrepo_failing` / `bundle_not_ready` detectors watch these GitRepos too.
