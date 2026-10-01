@@ -45,7 +45,9 @@ spec:
     spec:
       containers:
         - name: litellm
-          image: ghcr.io/berriai/litellm:v1.83.14-stable   # multi-arch (amd64 + arm64)
+          # main-stable build of 2026-09-29 (rev 580bde9), pinned by digest; multi-arch (amd64 + arm64).
+          # v1.83.14-stable had 10 fixable CRITICAL / 111 HIGH CVEs; this build has 1 / 9 (PyJWT).
+          image: ghcr.io/berriai/litellm@sha256:df15400b5b80925c45d3fd53f8f7a6c0eaa8a25a86833e1b358002e129018943
           args: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
           env:
             - {name: LITELLM_LOCAL_MODEL_COST_MAP, value: "True"}   # no startup fetch from GitHub (air-gap friendly)

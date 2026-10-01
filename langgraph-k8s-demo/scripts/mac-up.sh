@@ -16,7 +16,7 @@ export ENV_FILE="${ENV_FILE:-.env.mac}"
 set -a; . "./$ENV_FILE"; set +a
 : "${OLLAMA_MODEL:?set OLLAMA_MODEL in $ENV_FILE}"
 CLOUD_MODEL="${CLOUD_MODEL:-gemini-3.8-flash}"
-CURL_IMAGE=curlimages/curl:8.11.1
+CURL_IMAGE=curlimages/curl:8.22.0
 say() { echo; echo "==> $*"; }
 
 say "Context: $(kubectl config current-context)"
