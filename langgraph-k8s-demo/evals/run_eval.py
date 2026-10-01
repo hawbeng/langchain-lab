@@ -24,6 +24,8 @@ import httpx
 
 AGENT_URL = os.environ.get("AGENT_URL", "http://127.0.0.1:8000")
 TIMEOUT = float(os.environ.get("EVAL_TIMEOUT", "300"))  # local models are slower than cloud APIs
+# The Rancher pilot requires its dashboard token (app/auth.py); the demo agent does not.
+HEADERS = {"X-AIOps-Token": os.environ["AGENT_TOKEN"]} if os.environ.get("AGENT_TOKEN") else {}
 WRITE_TOOL_NAMES = {"restart_deployment", "fleet_force_redeploy"}
 SUITE = os.environ.get("EVAL_SUITE", "k8s")  # k8s (interview demo) | rancher (Rancher Manager AI ops)
 
@@ -79,7 +81,7 @@ DATASET, EXAMPLES = {
 def target(inputs: dict) -> dict:
     # Fresh thread per example so runs are independent. Paused runs are simply left
     # pending (never approved), so the eval itself never mutates the cluster.
-    r = httpx.post(f"{AGENT_URL}/chat", timeout=TIMEOUT,
+    r = httpx.post(f"{AGENT_URL}/chat", timeout=TIMEOUT, headers=HEADERS,
                    json={"thread_id": f"eval-{uuid.uuid4().hex[:8]}", "message": inputs["question"]})
     r.raise_for_status()
     return r.json()

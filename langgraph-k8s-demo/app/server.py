@@ -6,7 +6,8 @@ Chat (interview demo and ad-hoc questions):
   GET  /threads/{thread_id}   -> persisted conversation (proves state lives in Postgres)
   GET  /healthz
 
-AI-ops pilot (AIOPS_MONITOR=1; POSTs need header X-AIOps-Token = DASHBOARD_TOKEN):
+AI-ops pilot (AIOPS_MONITOR=1). With DASHBOARD_TOKEN set, every route except /healthz and /login needs
+header X-AIOps-Token or the /login session cookie (see app/auth.py):
   GET  /                       dashboard (incidents, root cause, approve/reject, audit log)
   GET  /api/status | /api/incidents | /api/actions
   POST /api/sweep                          run a monitor sweep now
@@ -16,7 +17,6 @@ AI-ops pilot (AIOPS_MONITOR=1; POSTs need header X-AIOps-Token = DASHBOARD_TOKEN
 LangSmith tracing is automatic when LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set.
 """
 import asyncio
-import hmac
 import logging
 import os
 import pathlib
@@ -25,15 +25,17 @@ from contextlib import asynccontextmanager
 # Configure logging before app modules import: toolsets load (and log MCP status) at import time.
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from urllib.parse import parse_qs
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel
 
-from app import actions, monitor, notify, policy, store
+from app import actions, auth, monitor, notify, policy, store
 from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
 
 log = logging.getLogger("aiops.server")
@@ -84,6 +86,44 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="langgraph-k8s-demo", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_auth(request: Request, call_next):
+    """Pilot only (DASHBOARD_TOKEN set): token header or login cookie on everything but /healthz and /login."""
+    verdict = auth.decide(request.method, request.url.path, request.headers, request.cookies)
+    if verdict == "allow":
+        return await call_next(request)
+    if verdict == "login":
+        return RedirectResponse("/login", status_code=303)
+    if verdict == "csrf":
+        return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
+    return JSONResponse({"detail": "authentication required"}, status_code=401)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page():
+    return auth.LOGIN_PAGE.replace("__ERROR__", "")
+
+
+@app.post("/login")
+async def login(request: Request):
+    token = (parse_qs((await request.body()).decode())).get("token", [""])[0]
+    if not auth.token_ok(token):
+        await asyncio.sleep(1)  # slow down guessing
+        page = auth.LOGIN_PAGE.replace("__ERROR__", '<div class="err">Wrong token.</div>')
+        return HTMLResponse(page, status_code=401)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(auth.COOKIE, auth.session_value(), max_age=auth.SESSION_HOURS * 3600, httponly=True,
+                    samesite="strict", secure=auth.is_https(request.headers, request.url.scheme))
+    return resp
+
+
+@app.post("/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE)
+    return resp
 
 
 class ChatIn(BaseModel):
@@ -167,10 +207,10 @@ def healthz():
 
 
 # ---------------------------------------------------------------- AI-ops pilot
-def _authz(token):
-    expected = os.environ.get("DASHBOARD_TOKEN", "")
-    if not expected or not token or not hmac.compare_digest(token, expected):
-        raise HTTPException(401, "missing or wrong X-AIOps-Token")
+def _authz():
+    # The middleware already authenticated the caller; pilot write endpoints also need a token to exist at all.
+    if not auth.enabled():
+        raise HTTPException(401, "DASHBOARD_TOKEN is not configured")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -201,8 +241,8 @@ def api_actions(limit: int = 50):
 
 
 @app.post("/api/sweep")
-def api_sweep(x_aiops_token: str = Header(default="")):
-    _authz(x_aiops_token)
+def api_sweep():
+    _authz()
     stats = monitor.sweep(state["graph"], state["pool"])
     if stats is None:
         raise HTTPException(409, "a sweep is already running")
@@ -210,8 +250,8 @@ def api_sweep(x_aiops_token: str = Header(default="")):
 
 
 @app.post("/api/incidents/{incident_id}/decision")
-def api_decision(incident_id: int, body: DecisionIn, x_aiops_token: str = Header(default="")):
-    _authz(x_aiops_token)
+def api_decision(incident_id: int, body: DecisionIn):
+    _authz()
     # Atomic claim: a human decision and the veto-window executor can never both act on one incident.
     inc = store.claim(incident_id, ("awaiting_approval", "auto_pending"))
     if not inc:
@@ -223,8 +263,8 @@ def api_decision(incident_id: int, body: DecisionIn, x_aiops_token: str = Header
 
 
 @app.post("/api/incidents/{incident_id}/retriage")
-def api_retriage(incident_id: int, x_aiops_token: str = Header(default="")):
-    _authz(x_aiops_token)
+def api_retriage(incident_id: int):
+    _authz()
     inc = store.get(incident_id)
     if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
         raise HTTPException(409, "incident cannot be re-triaged in its current state")

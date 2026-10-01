@@ -7,12 +7,14 @@ cd "$(dirname "$0")/.."; ENV_FILE="${ENV_FILE:-.env}"
 if [[ -f "$ENV_FILE" ]]; then set -a; . "./$ENV_FILE"; set +a; fi
 NS=rancher-aiops; PORT=8001; URL=http://127.0.0.1:$PORT; T="rancher-$(date +%H%M%S)"
 GITREPO="${GITREPO:-fleet-examples}"; GITREPO_NS="${GITREPO_NS:-fleet-local}"
+# The pilot requires its dashboard token on every route except /healthz (app/auth.py).
+TOKEN=$(kubectl -n $NS get secret agent-secrets -o jsonpath='{.data.DASHBOARD_TOKEN}' 2>/dev/null | base64 --decode || true)
 kubectl -n $NS port-forward svc/cluster-ops-agent $PORT:80 >/dev/null 2>&1 & PF=$!
 trap 'kill $PF 2>/dev/null' EXIT
 for _ in $(seq 30); do curl -sf $URL/healthz >/dev/null && break; sleep 1; done
 j() { if command -v jq >/dev/null; then jq .; elif python -V >/dev/null 2>&1; then python -m json.tool; else python3 -m json.tool; fi; }
 say() { echo; echo "=== $* ==="; read -rp "(enter) " _; }
-post() { curl -s -X POST "$URL/$1" -H 'content-type: application/json' -d "$2" | j; }
+post() { curl -s -X POST "$URL/$1" -H 'content-type: application/json' -H "X-AIOps-Token: $TOKEN" -d "$2" | j; }
 chat() { post chat "{\"thread_id\":\"$T\",\"message\":\"$1\"}"; }
 
 say "1. Fleet-wide health: one question instead of clicking through every cluster"

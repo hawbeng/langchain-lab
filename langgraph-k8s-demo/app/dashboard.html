@@ -73,8 +73,8 @@
   </div>
   <div class="controls">
     <input id="who" placeholder="your name" autocomplete="name">
-    <input id="token" type="password" placeholder="dashboard token">
     <button class="primary" id="sweep">Run sweep now</button>
+    <button id="logout">Sign out</button>
   </div>
 </header>
 <main>
@@ -97,13 +97,14 @@ const store = { get(k) { try { return localStorage.getItem(k) || ""; } catch { r
 const openIds = new Set();
 const deepLink = location.hash.match(/^#incident-(\d+)$/);  // Slack links open that incident
 if (deepLink) openIds.add(deepLink[1]);
-$("who").value = store.get("aiops-who"); $("token").value = store.get("aiops-token");
+$("who").value = store.get("aiops-who");
 $("who").onchange = () => store.set("aiops-who", $("who").value);
-$("token").onchange = () => store.set("aiops-token", $("token").value);
 
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json",
-    "X-AIOps-Token": $("token").value }, body: body ? JSON.stringify(body) : undefined });
+  // Authenticated by the HttpOnly session cookie from /login (same-origin only).
+  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401) { location.href = "/login"; throw new Error("session expired - sign in again"); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
@@ -113,7 +114,7 @@ const say = (t) => { $("msg").textContent = t; };
 async function refresh() {
   try {
     const [st, incs, acts] = await Promise.all(["/api/status", "/api/incidents", "/api/actions"]
-      .map((u) => fetch(u).then((r) => r.json())));
+      .map((u) => fetch(u).then((r) => { if (r.status === 401) { location.href = "/login"; } return r.json(); })));
     const ls = st.last_sweep || {};
     $("status").innerHTML = [
       ["mode", st.mode], ["monitor", st.monitor ? `every ${st.sweep_seconds}s` : "off"],
@@ -177,6 +178,7 @@ async function decide(id, approve) {
   refresh();
 }
 
+$("logout").onclick = async () => { await fetch("/logout", { method: "POST" }); location.href = "/login"; };
 $("sweep").onclick = async () => {
   $("sweep").disabled = true; say("Sweeping (new incidents are triaged by the agent; can take a minute)...");
   try { const s = await post("/api/sweep"); say(`Sweep done: ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }

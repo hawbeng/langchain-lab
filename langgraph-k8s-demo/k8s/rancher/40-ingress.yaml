@@ -1,0 +1,52 @@
+# AI-ops dashboard on the same NGINX ingress controller / VIP as rancher.hb.lab (192.168.6.20).
+# DNS: create an A record aiops.hb.lab -> 192.168.6.20 (same target as rancher.hb.lab).
+# TLS: self-signed certificate issued by cert-manager inside rancher-aiops (Rancher's own issuer lives in
+# cattle-system and would need its CA private key copied; to use your own CA, replace the Issuer below).
+# Auth is enforced by the app (app/auth.py): /login session cookie or X-AIOps-Token on every route.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: aiops-selfsigned
+  namespace: rancher-aiops
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: aiops-dashboard
+  namespace: rancher-aiops
+spec:
+  secretName: aiops-dashboard-tls
+  commonName: aiops.hb.lab
+  dnsNames: [aiops.hb.lab]
+  duration: 8760h          # 1 year
+  renewBefore: 720h        # renew 30 days early
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: aiops-selfsigned, kind: Issuer}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aiops-dashboard
+  namespace: rancher-aiops
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"   # a manual sweep with LLM triage can take minutes
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [aiops.hb.lab]
+      secretName: aiops-dashboard-tls
+  rules:
+    - host: aiops.hb.lab
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cluster-ops-agent
+                port: {number: 80}
