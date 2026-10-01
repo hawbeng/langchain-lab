@@ -9,4 +9,4 @@ kubernetes>=31
 fastapi>=0.115
 uvicorn[standard]>=0.30
 langsmith>=0.4
-langchain-mcp-adapters>=0.3
+langchain-mcp-adapters>=0.3.2
