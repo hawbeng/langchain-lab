@@ -9,6 +9,8 @@ What it does per bundle:
 - points the agent Deployment at agent-config + Secret agent-secrets (keys/tokens, never in Git) instead of
   the script-managed agent-llm Secret;
 - stamps a checksum of code + requirements + config on the pod template, so any change rolls the agent.
+Optional per bundle: include / exclude lists of "Kind/namespace/name" to split resources across bundles
+(e.g. the deliberately broken demo workload lives in its own bundle so it cannot mark the app unhealthy).
 """
 import hashlib
 import pathlib
@@ -52,6 +54,12 @@ def render(bundle, spec):
     for src in spec["sources"]:
         text = (APP_DIR / src).read_text(encoding="utf-8").replace("namespace: agent-demo", f"namespace: {ns}")
         docs += [d for d in yaml.safe_load_all(text) if d]
+    ref = lambda d: f"{d['kind']}/{d['metadata'].get('namespace', '')}/{d['metadata']['name']}"  # noqa: E731
+    if spec.get("include"):
+        docs = [d for d in docs if ref(d) in spec["include"]]
+    docs = [d for d in docs if ref(d) not in spec.get("exclude", [])]
+    if not any(d["kind"] == "Deployment" and d["metadata"]["name"] == "cluster-ops-agent" for d in docs):
+        return HEADER + yaml.dump_all(docs, Dumper=_Dumper, sort_keys=False, width=120)
     code, reqs = _code_files(), (APP_DIR / "requirements.txt").read_text(encoding="utf-8")
     config = {k: str(v) for k, v in spec["config"].items()}
     digest = hashlib.sha256(yaml.safe_dump([code, reqs, config], sort_keys=True).encode()).hexdigest()[:16]

@@ -3,7 +3,7 @@
 #   - read-only SSH deploy key for the repo (private key -> Secret in fleet-local/fleet-default only;
 #     public key -> GitHub via `gh`; nothing is printed or kept on disk)
 #   - GitRepo langchain-lab-pilot (fleet-local -> local cluster, fleet/aiops-pilot)
-#   - GitRepo langchain-lab-demo  (fleet-default -> DEMO_CLUSTER, fleet/demo)
+#   - GitRepo langchain-lab-demo  (fleet-default -> DEMO_CLUSTER, fleet/demo + fleet/demo-faults)
 # Both with drift correction, so manual changes are reverted to what Git says.
 #
 #   KUBECONFIG=~/.kube/rancher-local.yaml BRANCH=main ./scripts/setup-fleet.sh
@@ -50,7 +50,7 @@ metadata: {name: langchain-lab-demo, namespace: fleet-default}
 spec:
   repo: git@github.com:${REPO_SLUG}.git
   branch: ${BRANCH}
-  paths: [fleet/demo]
+  paths: [fleet/demo, fleet/demo-faults]
   clientSecretName: langchain-lab-git
   pollingInterval: 1m
   correctDrift: {enabled: true}

@@ -14,12 +14,6 @@ diff:
         - {"op": "remove", "path": "/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt"}
     - apiVersion: apps/v1
       kind: Deployment
-      name: payments-api
-      namespace: demo
-      operations:
-        - {"op": "remove", "path": "/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt"}
-    - apiVersion: apps/v1
-      kind: Deployment
       name: web
       namespace: demo
       operations:

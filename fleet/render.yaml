@@ -30,9 +30,14 @@ bundles:
       - k8s/20-postgres.yaml
       - k8s/40-networkpolicy.yaml
       - k8s/30-agent.yaml
+    exclude: [Deployment/demo/payments-api]   # lives in demo-faults
     config:
       MODEL: google_genai:gemini-3.8-flash
       TOOLSETS: k8s
       LANGSMITH_TRACING: "true"
       LANGSMITH_PROJECT: k8s-agent-demo
       LANGSMITH_ENDPOINT: https://apac.api.smith.langchain.com
+  demo-faults:                     # the deliberately crash-looping workload the demo diagnoses (same GitRepo)
+    namespace: demo
+    sources: [k8s/00-namespaces-and-demo-workloads.yaml]
+    include: [Deployment/demo/payments-api]
