@@ -44,6 +44,8 @@ jobs:
         run: shellcheck --version | head -2 && shellcheck -S warning -e SC1090 "$APP_DIR"/scripts/*.sh
       - name: bash syntax
         run: for f in "$APP_DIR"/scripts/*.sh; do bash -n "$f"; done
+      - name: Fleet bundles up to date with k8s/, app/ and fleet/render.yaml
+        run: pip install --quiet pyyaml && python "$APP_DIR/scripts/render_fleet.py" --check
 
   test:
     name: test (pytest + offline e2e on Postgres)
@@ -92,6 +94,8 @@ jobs:
       - name: validate (strict; Rancher RoleTemplate has no public schema and is skipped)
         working-directory: ${{ env.APP_DIR }}
         run: kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.33.0 k8s/*.yaml k8s/mac/*.yaml k8s/rancher/*.yaml
+      - name: validate rendered Fleet bundles
+        run: kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.33.0 fleet/*/manifests.yaml
 
   secrets:
     name: secrets (gitleaks, full history)
