@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 400290dac6578fdb
+        aiops/checksum: 36dd088c84aeb59c
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -476,6 +476,86 @@ data:
     READ_TOOLS = _load()
     WRITE_TOOLS = []
     ALL_TOOLS = READ_TOOLS
+  auth.py: |
+    """Authentication for the AI-ops pilot's HTTP surface (dashboard, API, chat), enabled when DASHBOARD_TOKEN
+    is set - i.e. on the pilot, not on the interview demo agent.
+
+    Every route except /healthz and /login needs either:
+      - header X-AIOps-Token: <token>          (scripts, API clients), or
+      - the session cookie set by /login       (browsers; HttpOnly, SameSite=Strict, Secure over HTTPS).
+    Cookie-authenticated non-GET requests must also come from the same origin (CSRF guard).
+
+    The cookie holds an HMAC of the token, never the token itself; rotating DASHBOARD_TOKEN logs everyone out.
+    """
+    import hashlib
+    import hmac
+    import os
+    from urllib.parse import urlparse
+
+    TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
+    COOKIE = "aiops_session"
+    PUBLIC = {"/healthz", "/login"}
+    SESSION_HOURS = 12
+
+
+    def enabled():
+        return bool(TOKEN)
+
+
+    def session_value():
+        return hmac.new(TOKEN.encode(), b"aiops-session-v1", hashlib.sha256).hexdigest()
+
+
+    def token_ok(token):
+        return bool(TOKEN) and bool(token) and hmac.compare_digest(token, TOKEN)
+
+
+    def cookie_ok(value):
+        return bool(TOKEN) and bool(value) and hmac.compare_digest(value, session_value())
+
+
+    def same_origin(headers):
+        """True if Origin (or Referer) names the host the request was sent to."""
+        src = headers.get("origin") or headers.get("referer") or ""
+        host = headers.get("x-forwarded-host") or headers.get("host") or ""
+        return bool(src) and bool(host) and urlparse(src).netloc == host
+
+
+    def decide(method, path, headers, cookies):
+        """'allow' | 'login' (browser to login page) | 'deny' (401) | 'csrf' (403)."""
+        if not enabled() or path in PUBLIC:
+            return "allow"
+        if token_ok(headers.get("x-aiops-token", "")):
+            return "allow"
+        if cookie_ok(cookies.get(COOKIE, "")):
+            if method not in ("GET", "HEAD", "OPTIONS") and not same_origin(headers):
+                return "csrf"
+            return "allow"
+        return "login" if method == "GET" and path == "/" else "deny"
+
+
+    def is_https(headers, scheme):
+        return headers.get("x-forwarded-proto", scheme) == "https"
+
+
+    LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Rancher AI Ops - sign in</title>
+    <style>
+     :root { --bg:#f6f7f9; --panel:#fff; --text:#1b1f24; --muted:#5d6671; --border:#dfe3e8; --accent:#1f6f5c; --on:#fff; --crit:#b42318; }
+     @media (prefers-color-scheme: dark) { :root { --bg:#0f1216; --panel:#171b21; --text:#e6e9ed; --muted:#9aa4af;
+       --border:#2a313a; --accent:#3fb68f; --on:#0b0e11; --crit:#f97066; } }
+     body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+       display:grid; place-items:center; min-height:100vh; padding:16px; box-sizing:border-box; }
+     form { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:24px; width:100%; max-width:360px; }
+     h1 { font-size:18px; margin:0 0 4px; } p { color:var(--muted); margin:0 0 16px; }
+     input { width:100%; box-sizing:border-box; padding:8px; border:1px solid var(--border); border-radius:6px;
+       background:var(--panel); color:var(--text); font:inherit; margin-bottom:12px; }
+     button { width:100%; padding:8px; border:0; border-radius:6px; background:var(--accent); color:var(--on); font:inherit; cursor:pointer; }
+     .err { color:var(--crit); margin-bottom:12px; }
+    </style></head><body>
+    <form method="post" action="/login"><h1>Rancher AI Ops</h1><p>Enter the dashboard token to continue.</p>
+    __ERROR__<input type="password" name="token" placeholder="dashboard token" autocomplete="current-password" required autofocus>
+    <button type="submit">Sign in</button></form></body></html>"""
   checks.py: |
     """Deterministic detectors for the AI-ops monitor: cheap, no LLM, run every sweep.
 
@@ -654,9 +734,9 @@ data:
     \ min-height: 16px; }\n  @media (max-width: 640px) { .inc-head { grid-template-columns: 1fr; } }\n</style>\n</head>\n\
     <body>\n<header>\n  <div>\n    <h1>Rancher AI Ops <span class=\"chip\">pilot</span></h1>\n    <div class=\"chips\" id=\"\
     status\" style=\"margin-top:6px\"></div>\n  </div>\n  <div class=\"controls\">\n    <input id=\"who\" placeholder=\"your\
-    \ name\" autocomplete=\"name\">\n    <input id=\"token\" type=\"password\" placeholder=\"dashboard token\">\n    <button\
-    \ class=\"primary\" id=\"sweep\">Run sweep now</button>\n  </div>\n</header>\n<main>\n  <div id=\"msg\"></div>\n  <h2>Incidents</h2>\n\
-    \  <div id=\"incidents\"><div class=\"empty\">Loading...</div></div>\n  <h2>Audit log</h2>\n  <div class=\"scroll\"><table><thead><tr><th>When</th><th>Incident</th><th>Action</th><th>Decision</th><th>By</th><th>Result</th></tr></thead>\n\
+    \ name\" autocomplete=\"name\">\n    <button class=\"primary\" id=\"sweep\">Run sweep now</button>\n    <button id=\"\
+    logout\">Sign out</button>\n  </div>\n</header>\n<main>\n  <div id=\"msg\"></div>\n  <h2>Incidents</h2>\n  <div id=\"\
+    incidents\"><div class=\"empty\">Loading...</div></div>\n  <h2>Audit log</h2>\n  <div class=\"scroll\"><table><thead><tr><th>When</th><th>Incident</th><th>Action</th><th>Decision</th><th>By</th><th>Result</th></tr></thead>\n\
     \    <tbody id=\"actions\"></tbody></table></div>\n</main>\n<script>\nconst $ = (id) => document.getElementById(id);\n\
     const esc = (s) => String(s ?? \"\").replace(/[&<>\"']/g, (c) => ({\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"\
     &quot;\",\"'\":\"&#39;\"}[c]));\nconst ago = (t) => { if (!t) return \"-\"; const s = Math.max(0, (Date.now() - new Date(t))\
@@ -666,16 +746,17 @@ data:
     \ Date(t).toLocaleTimeString()})`; };\nconst store = { get(k) { try { return localStorage.getItem(k) || \"\"; } catch\
     \ { return \"\"; } },\n                set(k, v) { try { localStorage.setItem(k, v); } catch {} } };\nconst openIds =\
     \ new Set();\nconst deepLink = location.hash.match(/^#incident-(\\d+)$/);  // Slack links open that incident\nif (deepLink)\
-    \ openIds.add(deepLink[1]);\n$(\"who\").value = store.get(\"aiops-who\"); $(\"token\").value = store.get(\"aiops-token\"\
-    );\n$(\"who\").onchange = () => store.set(\"aiops-who\", $(\"who\").value);\n$(\"token\").onchange = () => store.set(\"\
-    aiops-token\", $(\"token\").value);\n\nasync function post(path, body) {\n  const r = await fetch(path, { method: \"POST\"\
-    , headers: { \"content-type\": \"application/json\",\n    \"X-AIOps-Token\": $(\"token\").value }, body: body ? JSON.stringify(body)\
-    \ : undefined });\n  const j = await r.json().catch(() => ({}));\n  if (!r.ok) throw new Error(j.detail || r.statusText);\n\
-    \  return j;\n}\nconst say = (t) => { $(\"msg\").textContent = t; };\n\nasync function refresh() {\n  try {\n    const\
-    \ [st, incs, acts] = await Promise.all([\"/api/status\", \"/api/incidents\", \"/api/actions\"]\n      .map((u) => fetch(u).then((r)\
-    \ => r.json())));\n    const ls = st.last_sweep || {};\n    $(\"status\").innerHTML = [\n      [\"mode\", st.mode], [\"\
-    monitor\", st.monitor ? `every ${st.sweep_seconds}s` : \"off\"],\n      [\"downstream\", st.downstream ? \"on\" : \"off\"\
-    ], [\"last sweep\", ago(ls.finished_at || ls.started_at)],\n      [\"findings\", ls.findings ?? \"-\"], [\"budget\", `${st.max_actions_per_hour}/h,\
+    \ openIds.add(deepLink[1]);\n$(\"who\").value = store.get(\"aiops-who\");\n$(\"who\").onchange = () => store.set(\"aiops-who\"\
+    , $(\"who\").value);\n\nasync function post(path, body) {\n  // Authenticated by the HttpOnly session cookie from /login\
+    \ (same-origin only).\n  const r = await fetch(path, { method: \"POST\", headers: { \"content-type\": \"application/json\"\
+    \ },\n    body: body ? JSON.stringify(body) : undefined });\n  if (r.status === 401) { location.href = \"/login\"; throw\
+    \ new Error(\"session expired - sign in again\"); }\n  const j = await r.json().catch(() => ({}));\n  if (!r.ok) throw\
+    \ new Error(j.detail || r.statusText);\n  return j;\n}\nconst say = (t) => { $(\"msg\").textContent = t; };\n\nasync function\
+    \ refresh() {\n  try {\n    const [st, incs, acts] = await Promise.all([\"/api/status\", \"/api/incidents\", \"/api/actions\"\
+    ]\n      .map((u) => fetch(u).then((r) => { if (r.status === 401) { location.href = \"/login\"; } return r.json(); })));\n\
+    \    const ls = st.last_sweep || {};\n    $(\"status\").innerHTML = [\n      [\"mode\", st.mode], [\"monitor\", st.monitor\
+    \ ? `every ${st.sweep_seconds}s` : \"off\"],\n      [\"downstream\", st.downstream ? \"on\" : \"off\"], [\"last sweep\"\
+    , ago(ls.finished_at || ls.started_at)],\n      [\"findings\", ls.findings ?? \"-\"], [\"budget\", `${st.max_actions_per_hour}/h,\
     \ cooldown ${st.cooldown_minutes}m`],\n      [\"auto-approve\", st.auto_approve === \"low\" ? `LOW risk after ${st.veto_minutes}m\
     \ veto window` : \"off\"],\n      [\"slack\", st.notify ? \"on\" : \"off\"],\n    ].map(([k, v]) => `<span class=\"chip\"\
     >${esc(k)} <b>${esc(v)}</b></span>`).join(\"\") +\n      (ls.error ? `<span class=\"chip\" style=\"color:var(--crit)\"\
@@ -715,7 +796,8 @@ data:
     \ say(\"Enter your name first - approvals are audited.\"); return; }\n  say(`${approve ? \"Approving\" : \"Rejecting\"\
     } #${id}...`);\n  try { await post(`/api/incidents/${id}/decision`, { approve, by: who });\n        say(`#${id} ${approve\
     \ ? \"approved - fix executed, verifying on next sweeps\" : \"rejected\"}.`); }\n  catch (e) { say(`Failed: ${e.message}`);\
-    \ }\n  refresh();\n}\n\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping (new incidents\
+    \ }\n  refresh();\n}\n\n$(\"logout\").onclick = async () => { await fetch(\"/logout\", { method: \"POST\" }); location.href\
+    \ = \"/login\"; };\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping (new incidents\
     \ are triaged by the agent; can take a minute)...\");\n  try { const s = await post(\"/api/sweep\"); say(`Sweep done:\
     \ ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }\n  catch (e) { say(`Sweep\
     \ failed: ${e.message}`); }\n  $(\"sweep\").disabled = false; refresh();\n};\nrefresh(); setInterval(refresh, 15000);\n\
@@ -2006,7 +2088,8 @@ data:
       GET  /threads/{thread_id}   -> persisted conversation (proves state lives in Postgres)
       GET  /healthz
 
-    AI-ops pilot (AIOPS_MONITOR=1; POSTs need header X-AIOps-Token = DASHBOARD_TOKEN):
+    AI-ops pilot (AIOPS_MONITOR=1). With DASHBOARD_TOKEN set, every route except /healthz and /login needs
+    header X-AIOps-Token or the /login session cookie (see app/auth.py):
       GET  /                       dashboard (incidents, root cause, approve/reject, audit log)
       GET  /api/status | /api/incidents | /api/actions
       POST /api/sweep                          run a monitor sweep now
@@ -2016,7 +2099,6 @@ data:
     LangSmith tracing is automatic when LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set.
     """
     import asyncio
-    import hmac
     import logging
     import os
     import pathlib
@@ -2025,15 +2107,17 @@ data:
     # Configure logging before app modules import: toolsets load (and log MCP status) at import time.
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    from fastapi import FastAPI, Header, HTTPException
-    from fastapi.responses import HTMLResponse
+    from urllib.parse import parse_qs
+
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langgraph.checkpoint.postgres import PostgresSaver
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
     from pydantic import BaseModel
 
-    from app import actions, monitor, notify, policy, store
+    from app import actions, auth, monitor, notify, policy, store
     from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
 
     log = logging.getLogger("aiops.server")
@@ -2084,6 +2168,44 @@ data:
 
 
     app = FastAPI(title="langgraph-k8s-demo", lifespan=lifespan)
+
+
+    @app.middleware("http")
+    async def require_auth(request: Request, call_next):
+        """Pilot only (DASHBOARD_TOKEN set): token header or login cookie on everything but /healthz and /login."""
+        verdict = auth.decide(request.method, request.url.path, request.headers, request.cookies)
+        if verdict == "allow":
+            return await call_next(request)
+        if verdict == "login":
+            return RedirectResponse("/login", status_code=303)
+        if verdict == "csrf":
+            return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
+        return JSONResponse({"detail": "authentication required"}, status_code=401)
+
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page():
+        return auth.LOGIN_PAGE.replace("__ERROR__", "")
+
+
+    @app.post("/login")
+    async def login(request: Request):
+        token = (parse_qs((await request.body()).decode())).get("token", [""])[0]
+        if not auth.token_ok(token):
+            await asyncio.sleep(1)  # slow down guessing
+            page = auth.LOGIN_PAGE.replace("__ERROR__", '<div class="err">Wrong token.</div>')
+            return HTMLResponse(page, status_code=401)
+        resp = RedirectResponse("/", status_code=303)
+        resp.set_cookie(auth.COOKIE, auth.session_value(), max_age=auth.SESSION_HOURS * 3600, httponly=True,
+                        samesite="strict", secure=auth.is_https(request.headers, request.url.scheme))
+        return resp
+
+
+    @app.post("/logout")
+    def logout():
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(auth.COOKIE)
+        return resp
 
 
     class ChatIn(BaseModel):
@@ -2167,10 +2289,10 @@ data:
 
 
     # ---------------------------------------------------------------- AI-ops pilot
-    def _authz(token):
-        expected = os.environ.get("DASHBOARD_TOKEN", "")
-        if not expected or not token or not hmac.compare_digest(token, expected):
-            raise HTTPException(401, "missing or wrong X-AIOps-Token")
+    def _authz():
+        # The middleware already authenticated the caller; pilot write endpoints also need a token to exist at all.
+        if not auth.enabled():
+            raise HTTPException(401, "DASHBOARD_TOKEN is not configured")
 
 
     @app.get("/", response_class=HTMLResponse)
@@ -2201,8 +2323,8 @@ data:
 
 
     @app.post("/api/sweep")
-    def api_sweep(x_aiops_token: str = Header(default="")):
-        _authz(x_aiops_token)
+    def api_sweep():
+        _authz()
         stats = monitor.sweep(state["graph"], state["pool"])
         if stats is None:
             raise HTTPException(409, "a sweep is already running")
@@ -2210,8 +2332,8 @@ data:
 
 
     @app.post("/api/incidents/{incident_id}/decision")
-    def api_decision(incident_id: int, body: DecisionIn, x_aiops_token: str = Header(default="")):
-        _authz(x_aiops_token)
+    def api_decision(incident_id: int, body: DecisionIn):
+        _authz()
         # Atomic claim: a human decision and the veto-window executor can never both act on one incident.
         inc = store.claim(incident_id, ("awaiting_approval", "auto_pending"))
         if not inc:
@@ -2223,8 +2345,8 @@ data:
 
 
     @app.post("/api/incidents/{incident_id}/retriage")
-    def api_retriage(incident_id: int, x_aiops_token: str = Header(default="")):
-        _authz(x_aiops_token)
+    def api_retriage(incident_id: int):
+        _authz()
         inc = store.get(incident_id)
         if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
             raise HTTPException(409, "incident cannot be re-triaged in its current state")

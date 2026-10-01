@@ -89,7 +89,7 @@ resources there, so the agent sees the whole estate with **no Rancher user token
 export KUBECONFIG=~/.kube/rancher-local.yaml     # Rancher "local" cluster kubeconfig
 ./scripts/deploy-rancher.sh                      # ns rancher-aiops, least-privilege RBAC, Postgres, agent
 ./scripts/demo-rancher.sh                        # 7 steps: fleet health -> root cause -> stale GitOps -> ...
-EVAL_SUITE=rancher AGENT_URL=http://127.0.0.1:8001 python evals/run_eval.py   # with port-forward 8001
+EVAL_SUITE=rancher AGENT_URL=http://127.0.0.1:8001 AGENT_TOKEN=<dashboard token> python evals/run_eval.py   # port-forward 8001
 ```
 
 RBAC (`k8s/rancher/10-rbac.yaml`), verified from inside the pod with its own token: allowed to read
@@ -143,6 +143,16 @@ Guardrails (`app/policy.py`), checked **before** a write can reach the approval 
 30 min cooldown per identical action | 5 approved actions/hour. Every approve/reject/block is in
 `aiops_actions` with who, when, tool, args and result.
 
+### Dashboard access and authentication
+
+- **URL**: `https://aiops.hb.lab` via the same NGINX ingress/VIP as `rancher.hb.lab` (`k8s/rancher/40-ingress.yaml`);
+  create the DNS A record `aiops.hb.lab -> 192.168.6.20`. TLS is a self-signed cert-manager certificate (browser
+  warning once); replace the Issuer to use your CA. Slack links use `DASHBOARD_URL` (`fleet/render.yaml`).
+- **Auth** (`app/auth.py`, pilot only - active when `DASHBOARD_TOKEN` is set): every route except `/healthz` and
+  `/login` needs the session cookie from `/login` (HttpOnly, SameSite=Strict, Secure over HTTPS, 12 h) or header
+  `X-AIOps-Token`. Cookie-authenticated POSTs must be same-origin. This also protects `/chat` and `/resume`, which
+  could otherwise approve a paused write. `demo-rancher.sh` and the eval send the token; the demo agent is open.
+
 ### Automatic remediation with approvals (tiered, approve-by-timeout)
 
 ```
@@ -175,7 +185,8 @@ new incident -> triage with the incident's RUNBOOK (app/runbooks.py) -> agent pr
 ```bash
 export KUBECONFIG=~/.kube/rancher-local.yaml
 ./scripts/deploy-rancher.sh                                   # monitor on, mode=propose
-kubectl -n rancher-aiops port-forward svc/cluster-ops-agent 8001:80   # dashboard: http://127.0.0.1:8001/
+# dashboard: https://aiops.hb.lab (ingress; DNS A record -> 192.168.6.20), or port-forward:
+kubectl -n rancher-aiops port-forward svc/cluster-ops-agent 8001:80   # http://127.0.0.1:8001/
 kubectl -n rancher-aiops get secret agent-llm -o jsonpath='{.data.DASHBOARD_TOKEN}' | base64 --decode
 kubectl -n rancher-aiops logs deploy/cluster-ops-agent -c agent | grep aiops   # sweep log
 AIOPS_MODE=observe ./scripts/deploy-rancher.sh                # kill switch: no remediation at all

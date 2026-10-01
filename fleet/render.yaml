@@ -9,6 +9,7 @@ bundles:
       - k8s/rancher/10-rbac.yaml
       - k8s/rancher/20-roletemplate.yaml
       - k8s/rancher/30-mcp-networkpolicy.yaml
+      - k8s/rancher/40-ingress.yaml
       - k8s/20-postgres.yaml
       - k8s/40-networkpolicy.yaml
       - k8s/30-agent.yaml
@@ -21,7 +22,7 @@ bundles:
       AIOPS_SWEEP_SECONDS: "300"
       AIOPS_AUTO_APPROVE: low          # LOW-risk fixes run after the veto window unless vetoed; "off" = all need approval
       AIOPS_VETO_MINUTES: "10"
-      DASHBOARD_URL: http://127.0.0.1:8001   # used in Slack links (kubectl port-forward); set your ingress URL here
+      DASHBOARD_URL: https://aiops.hb.lab     # Slack links; ingress k8s/rancher/40-ingress.yaml (DNS A record -> 192.168.6.20)
       LANGSMITH_TRACING: "true"
       LANGSMITH_PROJECT: rancher-aiops
       LANGSMITH_ENDPOINT: https://apac.api.smith.langchain.com
