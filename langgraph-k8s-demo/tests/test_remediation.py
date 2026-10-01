@@ -215,3 +215,14 @@ def test_sweep_recovers_interrupted_work(monkeypatch):
     monkeypatch.setattr(notify, "event", lambda kind, inc, note="": sent.append((kind, inc["id"])))
     monitor.sweep(graph=None, pool=Pool())
     assert sent == [("escalated", 6)] and calls["finished"]["opened"] == 0
+
+
+def test_proposal_without_written_analysis_gets_a_fallback_summary(env, monkeypatch):
+    fs, _, _ = env
+    bare = AIMessage("", tool_calls=[{"name": "restart_deployment", "args": {"namespace": "demo", "name": "web"},
+                                      "id": "w2"}])
+    graph = g.build_graph(checkpointer=InMemorySaver(), model=Scripted([bare]))
+    iid = fs.add()
+    monitor.triage(graph, iid)
+    summary = fs.get(iid)["summary"]
+    assert "DETECTED: Deployment/web crash-looping" in summary and "PROPOSED: restart_deployment" in summary

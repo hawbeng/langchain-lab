@@ -51,8 +51,9 @@ Then reply with exactly these sections:
 ROOT CAUSE: one or two sentences, citing tool output.
 IMPACT: what is affected.
 RECOMMENDED FIX: concrete steps.
-Follow the runbook: if it says a write tool would safely fix this AND the evidence agrees, call it now -
-the platform applies approvals (low-risk actions run after a veto window, others wait for a human).
+Follow the runbook: if it says a write tool would safely fix this AND the evidence agrees, write the three
+sections FIRST and call the write tool in the same reply - the approver reads your sections to decide.
+The platform applies approvals (low-risk actions run after a veto window, others wait for a human).
 If no tool can fix it (host down, missing configuration, network), do NOT call a write tool;
 describe the manual fix instead. Be concise."""
 
@@ -88,7 +89,13 @@ def triage(graph, incident_id):
     proposal = snap.interrupts[0].value
     acts = proposal.get("actions", [])
     risk = policy.max_risk(acts)
-    summary = summary or "(agent proposed an action)"
+    if not summary.strip():  # the model called the tool without writing its analysis: keep approvers informed
+        proposed = ", ".join(f"{a['tool']}({json.dumps(a.get('args', {}), sort_keys=True)})" for a in acts)
+        summary = "\n".join([
+            f"DETECTED: {inc['title']}",
+            f"PROPOSED: {proposed}",
+            f"(The agent gave no written root cause; check the evidence and the LangSmith trace "
+            f"incident-{inc['id']} before approving.)"])
     if policy.auto_approvable(acts):
         at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=policy.VETO_MINUTES)
         store.set_status(inc["id"], "auto_pending", summary=summary, proposed_action=proposal, risk=risk,
