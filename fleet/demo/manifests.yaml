@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 10edd2bf19fdcd27
+        aiops/checksum: 6a9741396eb492d4
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -2634,7 +2634,7 @@ metadata:
 data:
   requirements.txt: |
     langgraph>=1.2.12,<2
-    langchain>=1.4.2,<2
+    langchain>=1.4.3,<2
     langchain-openai>=1.6.6
     langchain-anthropic>=1.7.4
     langchain-google-genai>=4.4.0
