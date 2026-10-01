@@ -326,6 +326,8 @@ the image is rebuilt with a patched Go. Production alternative: CloudNativePG or
 PostgreSQL image (hardened, SUSE-supported; needs an AppCo pull secret).
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs for pip, the Docker base image and Actions.
+On Dependabot PRs that touch `requirements.txt`, `.github/workflows/dependabot-render.yml` re-renders the Fleet
+bundles, commits them to the PR branch and dispatches CI for that commit, so every dependency PR is deployable as-is.
 Run locally: `pip install ruff pytest pip-audit && ruff check --select E9,F,B --line-length 130 . && pytest -q tests && pip-audit -r requirements.txt`.
 
 ## Offline test (no cluster, no LLM)
