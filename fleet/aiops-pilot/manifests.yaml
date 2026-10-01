@@ -453,7 +453,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: ecab10bcd66cf4e3
+        aiops/checksum: c18adde7831ff8f3
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -645,6 +645,8 @@ data:
 
     log = logging.getLogger("aiops.checks")
     RESTART_WINDOW = dt.timedelta(minutes=15)
+    # Fleet bundle label for workloads that are broken on purpose (e.g. the demo's payments-api).
+    EXPECTED_UNHEALTHY = "aiops.lab/expected-unhealthy"
 
 
     def _f(fingerprint, kind, severity, title, cluster=None, **evidence):
@@ -679,22 +681,40 @@ data:
                     out.append(_f(f"node_not_ready:{cid}:{node}", "node_not_ready", "critical",
                                   f"Node {node} on {name} is not Ready", cluster=name, cluster_id=cid, node=node,
                                   conditions=conds))
+        bundles = _list(FLEET, "bundles")
+        unready = [b for b in bundles if _bundle_unready(b)]
         for g in _list(FLEET, "gitrepos"):
-            bad = [x for x in g.get("status", {}).get("conditions", []) or []
-                   if (x.get("type") == "Ready" and x.get("status") != "True")
-                   or (x.get("type") == "Stalled" and x.get("status") == "True")]
+            conds = g.get("status", {}).get("conditions", []) or []
+            stalled = [x for x in conds if x.get("type") == "Stalled" and x.get("status") == "True"]
+            not_ready = [x for x in conds if x.get("type") == "Ready" and x.get("status") != "True"]
+            if not_ready and not stalled and not any(
+                    b["metadata"]["namespace"] == g["metadata"]["namespace"]
+                    and (b["metadata"].get("labels") or {}).get("fleet.cattle.io/repo-name") == g["metadata"]["name"]
+                    and not _expected_unhealthy(b) for b in unready):
+                not_ready = []  # only expected-unhealthy bundles are behind this GitRepo's NotReady
+            bad = stalled + not_ready
             if bad:
                 ref = f"{g['metadata']['namespace']}/{g['metadata']['name']}"
                 out.append(_f(f"gitrepo_failing:{ref}", "gitrepo_failing", "warning", f"Fleet GitRepo {ref} is not ready",
                               gitrepo=ref, conditions=bad))
-        for b in _list(FLEET, "bundles"):
-            rc = b.get("status", {}).get("display", {}).get("readyClusters", "")
-            if "/" in rc and rc.split("/")[0] != rc.split("/")[1]:
-                ref = f"{b['metadata']['namespace']}/{b['metadata']['name']}"
-                out.append(_f(f"bundle_not_ready:{ref}", "bundle_not_ready", "warning",
-                              f"Fleet bundle {ref} ready on {rc} clusters", bundle=ref, ready=rc))
+        for b in unready:
+            if _expected_unhealthy(b):
+                continue
+            rc = b["status"]["display"]["readyClusters"]
+            ref = f"{b['metadata']['namespace']}/{b['metadata']['name']}"
+            out.append(_f(f"bundle_not_ready:{ref}", "bundle_not_ready", "warning",
+                          f"Fleet bundle {ref} ready on {rc} clusters", bundle=ref, ready=rc))
         out += _system_pod_findings()
         return out, connected
+
+
+    def _bundle_unready(b):
+        rc = (b.get("status") or {}).get("display", {}).get("readyClusters", "")
+        return "/" in rc and rc.split("/")[0] != rc.split("/")[1]
+
+
+    def _expected_unhealthy(b):
+        return (b["metadata"].get("labels") or {}).get(EXPECTED_UNHEALTHY) == "true"
 
 
     def _system_pod_findings():

@@ -34,3 +34,41 @@ def test_recent_restart_is_reported_and_old_one_is_not(monkeypatch):
     assert _run(monkeypatch, [_pod("rancher-webhook-x-1", "Running", True, "rancher-webhook", 5)]) == \
         {"system_pod_restarting:rancher-webhook"}
     assert _run(monkeypatch, [_pod("rancher-webhook-x-1", "Running", True, "rancher-webhook", 120)]) == set()
+
+
+def _fleet(monkeypatch, bundles, gitrepo_conditions):
+    data = {"clusters": [], "gitrepos": [{"metadata": {"namespace": "fleet-default", "name": "langchain-lab-demo"},
+                                          "status": {"conditions": gitrepo_conditions}}],
+            "bundles": bundles}
+    monkeypatch.setattr(checks, "_list", lambda gv, plural, namespace=None: data.get(plural, []))
+    monkeypatch.setattr(checks, "_fleet_last_seen", lambda: {})
+    monkeypatch.setattr(checks, "_system_pod_findings", lambda: [])
+    return sorted(f["kind"] for f in checks.rancher_findings()[0])
+
+
+def _bundle(name, ready, expected=False):
+    labels = {"fleet.cattle.io/repo-name": "langchain-lab-demo"}
+    if expected:
+        labels[checks.EXPECTED_UNHEALTHY] = "true"
+    return {"metadata": {"namespace": "fleet-default", "name": name, "labels": labels},
+            "status": {"display": {"readyClusters": ready}}}
+
+
+NOT_READY = [{"type": "Ready", "status": "False"}, {"type": "Stalled", "status": "False"}]
+
+
+def test_expected_unhealthy_bundle_raises_nothing(monkeypatch):
+    bundles = [_bundle("langchain-lab-demo-fleet-demo", "1/1"),
+               _bundle("langchain-lab-demo-fleet-demo-faults", "0/1", expected=True)]
+    assert _fleet(monkeypatch, bundles, NOT_READY) == []
+
+
+def test_real_unready_bundle_still_reported(monkeypatch):
+    bundles = [_bundle("langchain-lab-demo-fleet-demo", "0/1"),
+               _bundle("langchain-lab-demo-fleet-demo-faults", "0/1", expected=True)]
+    assert _fleet(monkeypatch, bundles, NOT_READY) == ["bundle_not_ready", "gitrepo_failing"]
+
+
+def test_stalled_gitrepo_always_reported(monkeypatch):
+    stalled = [{"type": "Ready", "status": "True"}, {"type": "Stalled", "status": "True", "message": "dial tcp :22"}]
+    assert _fleet(monkeypatch, [], stalled) == ["gitrepo_failing"]
