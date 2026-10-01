@@ -188,3 +188,30 @@ def test_slack_message_and_post(monkeypatch):
     assert "fleet_force_redeploy" in text and "http://dash/#incident-7" in text
     notify._post({"text": text})
     assert got and got[0]["text"] == text
+
+
+def test_sweep_recovers_interrupted_work(monkeypatch):
+    calls = {}
+
+    class S:
+        def try_lock(self, conn): return True
+        def unlock(self, conn): pass
+        def sweep_started(self): return 1
+        def sweep_finished(self, *a, **k): calls["finished"] = k
+        def recover_interrupted(self):
+            return [5], [{"id": 6, "resolution": "execution was interrupted"}]
+        def reconcile(self, findings): return [], []
+        def tick_verifying(self, n): return []
+        def list_incidents(self, h): return []
+
+    class Pool:
+        def connection(self):
+            import contextlib
+            return contextlib.nullcontext(object())
+
+    sent = []
+    monkeypatch.setattr(monitor, "store", S())
+    monkeypatch.setattr(monitor.checks, "run_all", lambda: [])
+    monkeypatch.setattr(notify, "event", lambda kind, inc, note="": sent.append((kind, inc["id"])))
+    monitor.sweep(graph=None, pool=Pool())
+    assert sent == [("escalated", 6)] and calls["finished"]["opened"] == 0

@@ -38,6 +38,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS aiops_incidents_active_fp
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS risk TEXT;
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_execute_at TIMESTAMPTZ;
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_executed BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS aiops_actions (
   id          BIGSERIAL PRIMARY KEY,
   at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -117,15 +118,30 @@ def reconcile(findings):
 def claim(incident_id, from_statuses):
     """Atomically move an incident to 'executing' if it is still in one of from_statuses (human approve vs.
     veto-timer races, several replicas). Returns the row, or None if someone else got there first."""
-    return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id=%s AND status = ANY(%s) AND {ACTIVE}
-                  RETURNING *""", (incident_id, list(from_statuses)), one=True)
+    return _q(f"""UPDATE aiops_incidents SET status='executing', updated_at=now() WHERE id=%s AND status = ANY(%s)
+                  AND {ACTIVE} RETURNING *""", (incident_id, list(from_statuses)), one=True)
 
 
 def claim_due_auto():
     """Claim every auto_pending incident whose veto window has expired."""
-    return _q(f"""UPDATE aiops_incidents SET status='executing' WHERE id IN (
+    return _q(f"""UPDATE aiops_incidents SET status='executing', updated_at=now() WHERE id IN (
                     SELECT id FROM aiops_incidents WHERE status='auto_pending' AND auto_execute_at <= now() AND {ACTIVE}
                     FOR UPDATE SKIP LOCKED) RETURNING *""")
+
+
+def recover_interrupted(triage_minutes=10, execute_minutes=15):
+    """Work cut off by a pod restart. Call while holding the sweep lock (triage only runs under it).
+    Stuck triage -> 'open' (re-triaged); stuck execution -> 'escalated' (never silently retried)."""
+    retriage = _q(f"""UPDATE aiops_incidents SET status='open', summary=NULL, updated_at=now()
+                      WHERE status='triaging' AND {ACTIVE}
+                      AND coalesce(updated_at, first_seen) < now() - make_interval(mins => %s) RETURNING id""",
+                  (triage_minutes,))
+    escalated = _q(f"""UPDATE aiops_incidents SET status='escalated', updated_at=now(),
+                       resolution='execution was interrupted (pod restart?) - check the target, then re-triage'
+                       WHERE status='executing' AND {ACTIVE}
+                       AND coalesce(updated_at, first_seen) < now() - make_interval(mins => %s) RETURNING *""",
+                   (execute_minutes,))
+    return [r["id"] for r in retriage], escalated
 
 
 def tick_verifying(max_sweeps):
@@ -137,7 +153,7 @@ def tick_verifying(max_sweeps):
 
 
 def set_status(incident_id, status, **fields):
-    cols = ["status=%s"] + [f"{k}=%s" for k in fields]
+    cols = ["status=%s", "updated_at=now()"] + [f"{k}=%s" for k in fields]
     vals = [status] + [json.dumps(v, default=str) if k in ("proposed_action", "evidence") else v
                        for k, v in fields.items()]
     _q(f"UPDATE aiops_incidents SET {', '.join(cols)} WHERE id=%s", (*vals, incident_id))

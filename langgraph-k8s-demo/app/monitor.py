@@ -148,6 +148,12 @@ def sweep(graph, pool):
         sid = store.sweep_started()
         stats = {"findings": 0, "opened": 0, "resolved": 0, "triaged": 0}
         try:
+            retriage, interrupted = store.recover_interrupted()
+            if retriage or interrupted:
+                log.warning("recovered interrupted work: re-triage %s, escalated %s", retriage,
+                            [r["id"] for r in interrupted])
+            for r in interrupted:
+                notify.event("escalated", r, r.get("resolution") or "")
             findings = checks.run_all()
             new_ids, resolved = store.reconcile(findings)
             escalated = store.tick_verifying(VERIFY_SWEEPS)
