@@ -29,6 +29,34 @@ DENIED_KINDS = {"secret", "serviceaccount", "role", "rolebinding", "clusterrole"
                 "customresourcedefinition", "mutatingwebhookconfiguration", "validatingwebhookconfiguration",
                 "namespace", "node", "persistentvolume", "storageclass", "networkpolicy"}
 MAX_NODE_POOL_STEP = 2
+
+# ---- risk tiers for approve-by-timeout -------------------------------------------------------------
+# AIOPS_AUTO_APPROVE=low: if EVERY action an incident's triage proposes is LOW risk, it runs after a veto
+# window (AIOPS_VETO_MINUTES) unless a human rejects it first. MEDIUM/HIGH always need explicit approval.
+AUTO_APPROVE = os.environ.get("AIOPS_AUTO_APPROVE", "off")   # off | low
+VETO_MINUTES = int(os.environ.get("AIOPS_VETO_MINUTES", "10"))
+RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+def risk(tool, args=None):
+    """LOW = idempotent, self-healing, single workload; MEDIUM = shared component or spec change;
+    HIGH = creates/removes capacity or resources (and anything not classified)."""
+    args = args or {}
+    if tool in ("fleet_force_redeploy", "restart_deployment"):
+        return "low"
+    if tool == "downstream_rollout_restart":
+        return "low" if str(args.get("kind", "")).lower() == "deployment" else "medium"
+    if tool in ("restart_rancher_component", "mcp_patchKubernetesResource"):
+        return "medium"
+    return "high"
+
+
+def max_risk(actions):
+    return max((risk(a["tool"], a.get("args")) for a in actions), key=RISK_ORDER.get, default="high")
+
+
+def auto_approvable(actions):
+    return bool(actions) and MODE == "propose" and AUTO_APPROVE == "low" and max_risk(actions) == "low"
 # Never touched by downstream remediation: platform, Rancher, Fleet, Harvester, storage.
 PROTECTED_NS = re.compile(r"^(kube-.*|cattle-.*|fleet-.*|harvester-.*|longhorn-system|cert-manager|rancher-aiops)$")
 

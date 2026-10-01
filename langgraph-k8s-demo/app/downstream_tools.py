@@ -171,4 +171,6 @@ def downstream_rollout_restart(cluster: str, namespace: str, kind: str, name: st
 READ_TOOLS = [downstream_find_problem_pods, downstream_list_pods, downstream_get_warning_events,
               downstream_get_pod_logs]
 WRITE_TOOLS = [downstream_rollout_restart]
+if not (configured() or MOCK):  # no restricted Rancher token yet: offer nothing rather than failing tools
+    READ_TOOLS, WRITE_TOOLS = [], []
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS

@@ -22,12 +22,15 @@ kubectl get crd gitrepos.fleet.cattle.io >/dev/null
 # (seen in this lab: intermittent "dial tcp ...:22: connection timed out" in Fleet's clone job).
 GIT_URL="${GIT_URL:-ssh://git@ssh.github.com:443/${REPO_SLUG}.git}"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-curl -fsSL https://api.github.com/meta | "$PY" -c '
+# GitHub's SSH host keys via the authenticated API (unauthenticated /meta is rate-limited and can return nothing).
+gh api meta > "$tmp/meta.json" || { echo "could not read GitHub SSH host keys (gh api meta)"; exit 1; }
+"$PY" -c '
 import json, sys
 keys = json.load(sys.stdin)["ssh_keys"]
 for host in ("github.com", "[ssh.github.com]:443"):
     for key in keys:
-        print(host, key)' > "$tmp/known_hosts"
+        print(host, key)' < "$tmp/meta.json" > "$tmp/known_hosts"
+[[ -s "$tmp/known_hosts" ]] || { echo "empty known_hosts - refusing to continue"; exit 1; }
 
 if ! kubectl -n fleet-local get secret langchain-lab-git >/dev/null 2>&1; then
   ssh-keygen -q -t ed25519 -N "" -C "$KEY_TITLE" -f "$tmp/id"

@@ -43,6 +43,10 @@
   .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
   .status { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--chip); white-space: nowrap; }
   .status.awaiting_approval { background: var(--warn); color: var(--accent-text); }
+  .status.auto_pending { background: var(--info); color: var(--accent-text); }
+  .status.executing { color: var(--info); }
+  .risk { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; border: 1px solid currentColor; }
+  .risk.low { color: var(--ok); } .risk.medium { color: var(--warn); } .risk.high { color: var(--crit); }
   .status.escalated { background: var(--crit); color: var(--accent-text); }
   .status.resolved { color: var(--ok); } .status.verifying { color: var(--info); }
   .inc-body { display: none; padding: 0 12px 12px; border-top: 1px solid var(--border); }
@@ -86,9 +90,13 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const ago = (t) => { if (!t) return "-"; const s = Math.max(0, (Date.now() - new Date(t)) / 1000);
   return s < 120 ? `${Math.round(s)}s ago` : s < 7200 ? `${Math.round(s/60)}m ago` : s < 172800 ? `${Math.round(s/3600)}h ago` : `${Math.round(s/86400)}d ago`; };
+const until = (t) => { if (!t) return "soon"; const s = Math.round((new Date(t) - Date.now()) / 1000);
+  return s <= 0 ? "now" : s < 120 ? `in ${s}s` : `in ${Math.round(s / 60)}m (${new Date(t).toLocaleTimeString()})`; };
 const store = { get(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
                 set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 const openIds = new Set();
+const deepLink = location.hash.match(/^#incident-(\d+)$/);  // Slack links open that incident
+if (deepLink) openIds.add(deepLink[1]);
 $("who").value = store.get("aiops-who"); $("token").value = store.get("aiops-token");
 $("who").onchange = () => store.set("aiops-who", $("who").value);
 $("token").onchange = () => store.set("aiops-token", $("token").value);
@@ -111,6 +119,8 @@ async function refresh() {
       ["mode", st.mode], ["monitor", st.monitor ? `every ${st.sweep_seconds}s` : "off"],
       ["downstream", st.downstream ? "on" : "off"], ["last sweep", ago(ls.finished_at || ls.started_at)],
       ["findings", ls.findings ?? "-"], ["budget", `${st.max_actions_per_hour}/h, cooldown ${st.cooldown_minutes}m`],
+      ["auto-approve", st.auto_approve === "low" ? `LOW risk after ${st.veto_minutes}m veto window` : "off"],
+      ["slack", st.notify ? "on" : "off"],
     ].map(([k, v]) => `<span class="chip">${esc(k)} <b>${esc(v)}</b></span>`).join("") +
       (ls.error ? `<span class="chip" style="color:var(--crit)">sweep error: ${esc(ls.error)}</span>` : "");
     $("incidents").innerHTML = incs.length ? incs.map(card).join("") : `<div class="empty">No incidents in the last 24h.</div>`;
@@ -133,18 +143,21 @@ function card(i) {
   const pa = i.proposed_action, open = openIds.has(String(i.id)) ? " open" : "";
   const actions = pa && pa.actions ? pa.actions.map((a) => `${a.tool}(${JSON.stringify(a.args)})` +
     (a.preview ? `\n\nDRY-RUN PREVIEW (Rancher MCP plan):\n${a.preview}` : "")).join("\n\n") : "";
-  return `<div class="card${open}" data-id="${i.id}">
+  return `<div class="card${open}" data-id="${i.id}" id="incident-${i.id}">
     <div class="inc-head">
       <div class="sev ${esc(i.severity)}">${esc(i.severity)}<div class="meta">#${i.id}</div></div>
       <div><div class="title">${esc(i.title)}</div>
         <div class="meta">${esc(i.kind)} · ${esc(i.cluster || "-")} · first ${esc(ago(i.first_seen))} · last ${esc(ago(i.last_seen))}
         ${i.resolved_at ? " · resolved " + esc(ago(i.resolved_at)) + " (" + esc(i.resolution) + ")" : ""}</div></div>
-      <span class="status ${esc(i.status)}">${esc(i.status.replace("_", " "))}</span>
+      <span>${i.risk ? `<span class="risk ${esc(i.risk)}">${esc(i.risk)}</span> ` : ""}<span class="status ${esc(i.status)}">${esc(i.status.replace("_", " "))}</span></span>
     </div>
     <div class="inc-body">
-      ${i.status === "awaiting_approval" ? `<div class="label">Proposed action (waiting for approval)</div><pre>${esc(actions)}</pre>
+      ${i.status === "awaiting_approval" ? `<div class="label">Proposed action (${esc(i.risk || "?")} risk - waiting for approval)</div><pre>${esc(actions)}</pre>
         <div class="approve"><button class="primary" data-decide="approve" data-id="${i.id}">Approve</button>
         <button class="danger" data-decide="reject" data-id="${i.id}">Reject</button></div>` : ""}
+      ${i.status === "auto_pending" ? `<div class="label">Low-risk action - runs automatically ${esc(until(i.auto_execute_at))} unless vetoed</div><pre>${esc(actions)}</pre>
+        <div class="approve"><button class="primary" data-decide="approve" data-id="${i.id}">Approve now</button>
+        <button class="danger" data-decide="reject" data-id="${i.id}">Veto</button></div>` : ""}
       <div class="label">Agent analysis</div><pre>${esc(i.summary || (i.status === "open" ? "Waiting for triage..." : "-"))}</pre>
       ${i.status === "escalated" ? `<div class="label" style="color:var(--crit)">${esc(i.resolution)}</div>` : ""}
       <div class="label">Detector evidence</div><pre>${esc(JSON.stringify(i.evidence, null, 2))}</pre>
