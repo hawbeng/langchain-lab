@@ -1,0 +1,12 @@
+# gitleaks: default rules + Rancher token formats (the most likely secret to leak from this lab;
+# the default rule set does not recognise them). Used by .github/workflows/ci.yml.
+title = "langchain-lab"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "rancher-api-token"
+description = "Rancher API token (token-xxxxx:secret or ext/token-xxxxx:secret)"
+regex = '''(?:ext/)?token-[a-z0-9]{5}:[a-z0-9]{40,64}'''
+keywords = ["token-"]

@@ -1,0 +1,13 @@
+# Weekly update PRs; each one runs the CI above (tests + CVE scans) before it can be merged.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /langgraph-k8s-demo
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directory: /langgraph-k8s-demo
+    schedule: {interval: weekly}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
