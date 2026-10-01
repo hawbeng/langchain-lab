@@ -1,3 +1,8 @@
 .env
 __pycache__/
 .env.mac
+# kubeconfigs / credentials dropped next to the code: never commit
+/local.yaml
+/*kubeconfig*
+/*.kubeconfig
+/harvester-*.yaml

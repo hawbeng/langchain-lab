@@ -9,7 +9,9 @@
 # Model and keys come from .env (or ENV_FILE), exactly as for scripts/deploy.sh. Pilot settings:
 #   AIOPS_MODE=propose|observe (propose)   AIOPS_SWEEP_SECONDS (300)   AIOPS_MONITOR=1|0 (1)
 #   AIOPS_RANCHER_TOKEN  API token of the restricted "aiops-responder" Rancher user (enables the
-#                        downstream toolset). NEVER an admin token. Rancher URL + CA come from KUBECONFIG.
+#                        downstream and rancher_mcp toolsets).
+#   SUSE Application Collection MCP (appco toolset) is enabled automatically when Rancher's AI agent
+#   has it configured: its basic-auth Secret is copied into the namespace (values never printed). NEVER an admin token. Rancher URL + CA come from KUBECONFIG.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ENV_FILE="${ENV_FILE:-.env}"
@@ -28,12 +30,21 @@ DASHBOARD_TOKEN=$(kubectl -n $NS get secret agent-llm -o jsonpath='{.data.DASHBO
 [[ -n "$DASHBOARD_TOKEN" ]] || DASHBOARD_TOKEN=$(openssl rand -hex 16 2>/dev/null || python3 -c "import secrets; print(secrets.token_hex(16))")
 TOOLSETS=rancher
 
+# Application Collection MCP: reuse the credentials already configured for Rancher's AppCo agent.
+APPCO_SECRET=$(kubectl -n cattle-ai-agent-system get aiagentconfigs.ai.cattle.io -o \
+  jsonpath='{range .items[?(@.spec.mcpURL=="https://mcp.apps.rancher.io")]}{.spec.authenticationSecret}{end}' 2>/dev/null || true)
+if [[ -n "$APPCO_SECRET" ]]; then
+  kubectl -n cattle-ai-agent-system get secret "$APPCO_SECRET" -o json | python3 scripts/copy_secret.py appco-mcp-auth $NS \
+    | kubectl apply -f - >/dev/null
+  TOOLSETS=rancher,appco
+fi
+
 if ! kubectl -n $NS get secret agent-db >/dev/null 2>&1; then
   kubectl -n $NS create secret generic agent-db \
     --from-literal=password="$(openssl rand -hex 16 2>/dev/null || python3 -c "import secrets; print(secrets.token_hex(16))")"
 fi
 if [[ -n "${AIOPS_RANCHER_TOKEN:-}" ]]; then
-  TOOLSETS=rancher,downstream
+  TOOLSETS=$TOOLSETS,downstream,rancher_mcp
   server=$(kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.server}')
   RANCHER_URL="${RANCHER_URL:-${server%%/k8s/clusters/*}}"
   RANCHER_CA_PEM=$(kubectl config view --minify --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 --decode || true)
@@ -63,6 +74,7 @@ kubectl -n $NS create configmap agent-reqs --from-file=requirements.txt --dry-ru
 for f in k8s/20-postgres.yaml k8s/40-networkpolicy.yaml k8s/30-agent.yaml; do
   sed "s/namespace: agent-demo/namespace: $NS/" "$f" | kubectl apply -f -
 done
+kubectl apply -f k8s/rancher/30-mcp-networkpolicy.yaml
 kubectl -n $NS rollout status statefulset/agent-db --timeout=300s
 kubectl -n $NS rollout restart deployment/cluster-ops-agent >/dev/null   # pick up code/secret changes
 kubectl -n $NS rollout status deployment/cluster-ops-agent --timeout=300s

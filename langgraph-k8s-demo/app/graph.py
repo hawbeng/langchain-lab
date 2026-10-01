@@ -17,7 +17,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
 from app import policy
-from app.toolsets import ALL_TOOLS, WRITE_TOOLS  # chosen by TOOLSETS (k8s, rancher, downstream)
+from app.toolsets import ALL_TOOLS, PREVIEWS, WRITE_TOOLS  # chosen by TOOLSETS
 
 SYSTEM = (
     "You are an operations assistant for a SUSE Rancher lab (Rancher Manager, RKE2, Harvester, Fleet). "
@@ -65,7 +65,9 @@ def build_graph(checkpointer=None, model=None):
             # Pause here. Nothing has executed yet, so re-running this node on resume is safe.
             decision = interrupt({
                 "question": "Approve these write actions?",
-                "actions": [{"tool": c["name"], "args": c["args"]} for c in writes],
+                "actions": [{"tool": c["name"], "args": c["args"],
+                             **({"preview": PREVIEWS[c["name"]](c["args"])} if c["name"] in PREVIEWS else {})}
+                            for c in writes],
             })
             approved = bool(decision.get("approve")) if isinstance(decision, dict) else bool(decision)
 

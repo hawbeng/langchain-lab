@@ -131,7 +131,8 @@ async function refresh() {
 
 function card(i) {
   const pa = i.proposed_action, open = openIds.has(String(i.id)) ? " open" : "";
-  const actions = pa && pa.actions ? pa.actions.map((a) => `${a.tool}(${JSON.stringify(a.args)})`).join("\n") : "";
+  const actions = pa && pa.actions ? pa.actions.map((a) => `${a.tool}(${JSON.stringify(a.args)})` +
+    (a.preview ? `\n\nDRY-RUN PREVIEW (Rancher MCP plan):\n${a.preview}` : "")).join("\n\n") : "";
   return `<div class="card${open}" data-id="${i.id}">
     <div class="inc-head">
       <div class="sev ${esc(i.severity)}">${esc(i.severity)}<div class="meta">#${i.id}</div></div>

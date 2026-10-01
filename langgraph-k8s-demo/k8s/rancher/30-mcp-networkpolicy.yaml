@@ -1,0 +1,15 @@
+# Lets the AI-ops agent reach Rancher's MCP server (rancher-ai-mcp in cattle-ai-agent-system).
+# Additive to k8s/40-networkpolicy.yaml. Port is the pod port (service 80 -> 9092).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-to-rancher-mcp
+  namespace: rancher-aiops
+spec:
+  podSelector: {matchLabels: {app: cluster-ops-agent}}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cattle-ai-agent-system}}
+          podSelector: {matchLabels: {app: rancher-mcp-server}}
+      ports: [{port: 9092}]
