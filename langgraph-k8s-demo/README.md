@@ -270,7 +270,7 @@ Tear down: `kubectl delete ns llm agent-demo demo`.
 | Agent pod stuck in `Init` | initContainer can't reach PyPI. Check `kubectl -n agent-demo logs deploy/cluster-ops-agent -c deps`; allow egress or use the Dockerfile + Harbor |
 | `agent-db` PVC `Pending` | No default StorageClass: `kubectl get sc`; add `storageClassName: harvester-longhorn` (or `longhorn`) to the claim |
 | Tool errors mention `timeout` to `10.x.x.1` | NetworkPolicy blocking the apiserver: confirm the apiserver port with `kubectl get ep kubernetes` and add it to `agent-egress` |
-| `ErrImagePull` | Cluster can't reach Docker Hub; mirror `python:3.12-slim`, `postgres:16-alpine`, `nginx`, `busybox` via Harbor |
+| `ErrImagePull` | Cluster can't reach Docker Hub; mirror `python:3.12-slim`, `postgres:16.15-alpine3.24`, `nginx`, `busybox` via Harbor |
 | 401 from the LLM or LangSmith | Re-export the key and rerun `deploy.sh` (it updates the `agent-llm` secret and restarts the pod) |
 
 ## CI and security scanning (`.github/workflows/ci.yml`)
@@ -286,6 +286,13 @@ Actions are pinned to commit SHAs; scanners are downloaded from their releases a
 | secrets | `gitleaks` over full history, default rules + Rancher token rule (`.gitleaks.toml`) | fail |
 | cve (deps) | `pip-audit -r requirements.txt` | fail on any known CVE |
 | cve (images) | Trivy on the built agent image; third-party images from `k8s/` and scripts; `trivy config` misconfig scan | agent image: fail on fixable CRITICAL; others: report (job summary + `trivy-reports` artifact) |
+
+Image CVE status (Trivy, fixable HIGH/CRITICAL, 2026-10-01): `nginx:1.30.5-alpine` 0/1, `curlimages/curl:8.22.0`
+0/0, `busybox:1.36` 0/0, litellm `main-stable@sha256:df15400b...` 1 CRITICAL (PyJWT) / 9 HIGH, `python:3.12-slim`
+0/7, `postgres:16.15-alpine3.24` 1/21. **Known exception:** the postgres CRITICAL is in the Go standard library
+compiled into `gosu`, shipped in every official postgres tag (alpine and debian alike); it is fixed upstream when
+the image is rebuilt with a patched Go. Production alternative: CloudNativePG or the SUSE Application Collection
+PostgreSQL image (hardened, SUSE-supported; needs an AppCo pull secret).
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs for pip, the Docker base image and Actions.
 Run locally: `pip install ruff pytest pip-audit && ruff check --select E9,F,B --line-length 130 . && pytest -q tests && pip-audit -r requirements.txt`.
