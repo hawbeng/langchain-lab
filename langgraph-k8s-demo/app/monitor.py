@@ -36,6 +36,16 @@ VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
 # requests in chat). Their definitions alone were ~30% of every triage model call.
 TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
                             "mcp_createProject", "mcp_scaleClusterNodePool", "mcp_createKubernetesResource"})
+# Rancher MCP tools are not offered to triage either: their generic schemas were 63% of every triage model call,
+# and for the restricted aiops-responder identity they mostly return nothing. The native Rancher/downstream_*
+# tools cover triage. Re-enable specific ones (e.g. "mcp_analyzeCluster") once they work for that identity.
+TRIAGE_MCP_TOOLS = frozenset(s.strip() for s in os.environ.get("AIOPS_TRIAGE_MCP_TOOLS", "").split(",") if s.strip())
+
+
+def triage_exclude(tool_names):
+    """Names of the tools the triage graph must not offer, given every tool the agent has."""
+    return TRIAGE_EXCLUDE | {n for n in tool_names if n.startswith("mcp_") and n not in TRIAGE_MCP_TOOLS}
+
 
 TRIAGE_PROMPT = """AUTOMATED INCIDENT #{id} [{severity}] {kind}
 Cluster: {cluster}
@@ -45,11 +55,10 @@ Detector evidence (JSON): {evidence}
 RUNBOOK for {kind}: {runbook}
 
 You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
-workloads inside a cluster prefer the Rancher MCP tools (mcp_inspectPod, mcp_getDeployment,
-mcp_analyzeFleetResources, mcp_analyzeCluster, mcp_getNodeMetrics) when available, else the
-downstream_* tools; for Rancher/Fleet state use the Rancher tools and mcp_listGitRepos/mcp_getBundle;
-for cluster/machine problems use mcp_analyzeCluster / mcp_analyzeClusterMachines; for image or chart
-questions consult SUSE Application Collection (appco_*) and prefer its supported images/charts).
+workloads inside a cluster use the downstream_* tools - read the failing pod's logs; for Rancher, Fleet
+and cluster state use the Rancher tools (get_cluster_details, get_fleet_status, rancher_system_health,
+search_rancher_logs); for image or chart questions consult SUSE Application Collection (appco_*) and
+prefer its supported images/charts). Only call tools you have been given.
 Never create clusters or projects during triage - provisioning is only for explicit human requests.
 Then reply with exactly these sections:
 ROOT CAUSE: one or two sentences, citing tool output.

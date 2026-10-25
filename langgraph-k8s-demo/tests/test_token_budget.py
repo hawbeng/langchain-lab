@@ -33,3 +33,16 @@ def test_empty_mcp_result_becomes_an_explicit_error():
 def test_mcp_result_is_capped():
     out = mcp_common.text("x" * 10_000)
     assert len(out) < mcp_common.MAX_CHARS + 60 and out.endswith("(10000 chars)")
+
+
+def test_triage_drops_rancher_mcp_tools_unless_allowed(monkeypatch):
+    names = ["get_fleet_status", "mcp_inspectPod", "mcp_analyzeCluster", "mcp_createK3kCluster"]
+    assert monitor.triage_exclude(names) >= {"mcp_inspectPod", "mcp_analyzeCluster", "mcp_createK3kCluster"}
+    assert "get_fleet_status" not in monitor.triage_exclude(names)
+    monkeypatch.setattr(monitor, "TRIAGE_MCP_TOOLS", frozenset({"mcp_analyzeCluster", "mcp_createK3kCluster"}))
+    ex = monitor.triage_exclude(names)
+    assert "mcp_analyzeCluster" not in ex and "mcp_createK3kCluster" in ex, "provisioning stays out regardless"
+
+
+def test_triage_prompt_names_no_mcp_tools():
+    assert "mcp_" not in monitor.TRIAGE_PROMPT

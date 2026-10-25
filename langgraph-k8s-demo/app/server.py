@@ -41,9 +41,10 @@ from app.graph import build_graph
 
 
 def _build_graphs(saver):
-    """chat: every tool; triage (monitor, incident decisions, re-triage): without provisioning tools."""
+    """chat: every tool; triage (monitor, incident decisions, re-triage): no provisioning or Rancher MCP tools."""
     return {"graph": build_graph(checkpointer=saver),
-            "triage_graph": build_graph(checkpointer=saver, exclude=monitor.TRIAGE_EXCLUDE)}
+            "triage_graph": build_graph(checkpointer=saver,
+                                        exclude=monitor.triage_exclude(t.name for t in agent_graph.ACTIVE_TOOLS))}
 
 log = logging.getLogger("aiops.server")
 # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.

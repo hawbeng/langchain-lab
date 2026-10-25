@@ -25,12 +25,12 @@ RUNBOOKS = {
         "Check rancher_system_health and search_rancher_logs. For a stuck restartable controller propose "
         "restart_rancher_component [MEDIUM: needs approval]; otherwise recommend manual steps."),
     "workload_unhealthy": (
-        "Read the failing pod's logs and events first (mcp_inspectPod, or downstream_get_pod_logs). Only for a "
+        "Read the failing pod's logs and events first (downstream_get_pod_logs, downstream_get_warning_events). Only for a "
         "TRANSIENT failure (lost dependency now back, OOM after a spike, stuck rollout) propose "
         "downstream_rollout_restart for the owning Deployment [LOW: runs after the veto window]. For "
         "configuration errors (missing env var/Secret, bad image, bad command) do NOT restart: recommend the "
-        "fix, or propose mcp_patchKubernetesResource with the exact JSON patch only if you know the correct "
-        "value [MEDIUM: needs approval]. Never create Secrets or credentials."),
+        "fix for a human to apply (or, if you have mcp_patchKubernetesResource and know the correct value, "
+        "propose it with the exact JSON patch [MEDIUM: needs approval]). Never create Secrets or credentials."),
     "cluster_unhealthy": (
         "No automatic remediation: Rancher cannot act on a disconnected cluster. Give concrete recovery steps "
         "(host/VM reachability, rke2/k3s service, cattle-cluster-agent logs, network path to Rancher)."),
