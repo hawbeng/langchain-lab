@@ -72,3 +72,35 @@ def test_real_unready_bundle_still_reported(monkeypatch):
 def test_stalled_gitrepo_always_reported(monkeypatch):
     stalled = [{"type": "Ready", "status": "True"}, {"type": "Stalled", "status": "True", "message": "dial tcp :22"}]
     assert _fleet(monkeypatch, [], stalled) == ["gitrepo_failing"]
+
+
+def _downstream(monkeypatch, pods=None, error=None):
+    def problem_pods(_cid):
+        if error:
+            raise error
+        return pods
+    monkeypatch.setattr(checks.ds, "configured", lambda: True)
+    monkeypatch.setattr(checks.ds, "problem_pods", problem_pods)
+    return [f["evidence"]["owner"] for f in checks.downstream_findings({"c-1": "harvester-01"})]
+
+
+def _bad(owner, expected=False):
+    return {"namespace": "demo", "pod": owner.lower() + "-x", "owner": owner, "reason": "CrashLoopBackOff",
+            "restarts": 9, "expected": expected}
+
+
+def test_expected_unhealthy_pods_open_no_incident(monkeypatch):
+    # payments-api is broken on purpose (pod label aiops.lab/expected-unhealthy): it flapped into 429 incidents
+    pods = [_bad("Deployment/payments-api", expected=True), _bad("Deployment/web")]
+    assert _downstream(monkeypatch, pods) == ["Deployment/web"]
+
+
+def test_unreadable_cluster_is_logged_once(monkeypatch, caplog):
+    checks._scan_failures.clear()
+    forbidden = Exception("Forbidden")
+    forbidden.status = 403
+    for _ in range(3):
+        assert _downstream(monkeypatch, error=forbidden) == []
+    warnings = [r for r in caplog.records if "downstream scan" in r.getMessage()]
+    assert len(warnings) == 1 and "not bound" in warnings[0].getMessage()
+    assert _downstream(monkeypatch, pods=[]) == [] and "c-1" not in checks._scan_failures

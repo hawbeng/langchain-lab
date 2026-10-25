@@ -9,8 +9,14 @@
 import os
 
 
-def load(names=None):
-    names = names or [s.strip() for s in os.environ.get("TOOLSETS", "k8s").split(",") if s.strip()]
+def requested():
+    return [s.strip() for s in os.environ.get("TOOLSETS", "k8s").split(",") if s.strip()]
+
+
+def load(names=None, refresh=False):
+    """(tools, write tools, previews). refresh=True retries MCP toolsets that came up empty (server down at
+    startup); the others are static."""
+    names = names or requested()
     tools, writes, previews = [], [], {}
     for name in names:
         if name == "k8s":
@@ -25,6 +31,8 @@ def load(names=None):
             from app import appco_tools as m
         else:
             raise ValueError(f"unknown toolset '{name}' (expected k8s, rancher, downstream, rancher_mcp or appco)")
+        if refresh and name in MCP_TOOLSETS and not m.ALL_TOOLS:
+            m.reload()
         tools += m.ALL_TOOLS
         writes += m.WRITE_TOOLS
         previews.update(getattr(m, "PREVIEWS", {}))
@@ -35,6 +43,15 @@ def load(names=None):
     return tools, writes, previews
 
 
+def missing_mcp():
+    """Requested MCP toolsets that currently offer no tools (server was unreachable, or credentials missing)."""
+    import importlib
+
+    return [n for n in requested() if n in MCP_TOOLSETS
+            and not importlib.import_module(f"app.{MCP_TOOLSETS[n]}").ALL_TOOLS]
+
+
+MCP_TOOLSETS = {"rancher_mcp": "mcp_tools", "appco": "appco_tools"}
 OVERLAPPED_BY_MCP = {"downstream_list_pods", "downstream_get_warning_events", "downstream_get_pod_logs"}
 
 

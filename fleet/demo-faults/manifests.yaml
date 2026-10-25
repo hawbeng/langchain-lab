@@ -4,6 +4,8 @@ kind: Deployment
 metadata:
   name: payments-api
   namespace: demo
+  labels:
+    aiops.lab/expected-unhealthy: 'true'
 spec:
   replicas: 1
   selector:
@@ -13,6 +15,7 @@ spec:
     metadata:
       labels:
         app: payments-api
+        aiops.lab/expected-unhealthy: 'true'
     spec:
       containers:
       - name: api

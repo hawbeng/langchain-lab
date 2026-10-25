@@ -40,6 +40,11 @@ def _load():
             for n in sorted(READ & server.keys())]
 
 
-READ_TOOLS = _load()
-WRITE_TOOLS = []
-ALL_TOOLS = READ_TOOLS
+def reload():
+    """Retry loading (the MCP server may have been unreachable at startup). See toolsets.load(refresh=True)."""
+    global READ_TOOLS, ALL_TOOLS
+    READ_TOOLS = ALL_TOOLS = _load()
+
+
+READ_TOOLS, WRITE_TOOLS, ALL_TOOLS = [], [], []
+reload()

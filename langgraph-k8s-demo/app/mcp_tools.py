@@ -79,5 +79,12 @@ def _previewer(plan_tool):
     return preview
 
 
-READ_TOOLS, WRITE_TOOLS, PREVIEWS = _load()
-ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
+def reload():
+    """Retry loading (the MCP server may have been down when the pod started). See toolsets.load(refresh=True)."""
+    global READ_TOOLS, WRITE_TOOLS, PREVIEWS, ALL_TOOLS
+    READ_TOOLS, WRITE_TOOLS, PREVIEWS = _load()
+    ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
+
+
+READ_TOOLS, WRITE_TOOLS, PREVIEWS, ALL_TOOLS = [], [], {}, []
+reload()

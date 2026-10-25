@@ -12,8 +12,7 @@ from app.rancher_tools import FLEET, MGMT, SYSTEM_NAMESPACES, _clients, _cond, _
 
 log = logging.getLogger("aiops.checks")
 RESTART_WINDOW = dt.timedelta(minutes=15)
-# Fleet bundle label for workloads that are broken on purpose (e.g. the demo's payments-api).
-EXPECTED_UNHEALTHY = "aiops.lab/expected-unhealthy"
+EXPECTED_UNHEALTHY = ds.EXPECTED_UNHEALTHY
 
 
 def _f(fingerprint, kind, severity, title, cluster=None, **evidence):
@@ -120,16 +119,33 @@ def downstream_findings(connected):
         try:
             pods = ds.problem_pods(cid)
         except Exception as e:  # noqa: BLE001 - one unreachable cluster must not stop the sweep
-            log.warning("downstream scan of %s failed: %s", cid, e)
+            _scan_failed(cid, cname, e)
             continue
+        if _scan_failures.pop(cid, None):
+            log.info("downstream scan of %s (%s) works again", cname, cid)
         by_owner = {}
         for p in pods:
+            if p.get("expected"):  # broken on purpose (label EXPECTED_UNHEALTHY): not an incident
+                continue
             by_owner.setdefault((p["namespace"], p["owner"]), []).append(p)
         for (ns, owner), ps in by_owner.items():
             out.append(_f(f"workload_unhealthy:{cid}:{ns}/{owner}", "workload_unhealthy", "warning",
                           f"{owner} in {ns} on {cname}: {ps[0]['reason']} ({len(ps)} pod(s), {ps[0]['restarts']} restarts)",
                           cluster=cname, cluster_id=cid, namespace=ns, owner=owner, pods=ps[:5]))
     return out
+
+
+_scan_failures = {}  # cluster id -> last error text, so a cluster we cannot read is logged once, not every sweep
+
+
+def _scan_failed(cid, cname, e):
+    status = getattr(e, "status", None)
+    msg = f"HTTP {status}" if status else f"{type(e).__name__}: {e}"
+    if _scan_failures.get(cid) != msg:
+        hint = " (aiops-responder is not bound to this cluster)" if status == 403 else ""
+        log.warning("downstream scan of %s (%s) failed: %s%s; logged again only if the error changes",
+                    cname, cid, msg, hint)
+    _scan_failures[cid] = msg
 
 
 def run_all():

@@ -123,7 +123,8 @@ async function refresh() {
       ["auto-approve", st.auto_approve === "low" ? `LOW risk after ${st.veto_minutes}m veto window` : "off"],
       ["slack", st.notify ? "on" : "off"],
     ].map(([k, v]) => `<span class="chip">${esc(k)} <b>${esc(v)}</b></span>`).join("") +
-      (ls.error ? `<span class="chip" style="color:var(--crit)">sweep error: ${esc(ls.error)}</span>` : "");
+      (ls.error ? `<span class="chip" style="color:var(--crit)">sweep error: ${esc(ls.error)}</span>` : "") +
+      ((st.missing_toolsets || []).length ? `<span class="chip" style="color:var(--crit)">MCP unavailable (retrying): ${esc(st.missing_toolsets.join(", "))}</span>` : "");
     $("incidents").innerHTML = incs.length ? incs.map(card).join("") : `<div class="empty">No incidents in the last 24h.</div>`;
     document.querySelectorAll(".inc-head").forEach((h) => h.onclick = () => {
       const c = h.parentElement, id = c.dataset.id; c.classList.toggle("open");

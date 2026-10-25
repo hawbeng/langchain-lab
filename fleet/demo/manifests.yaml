@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 10edd2bf19fdcd27
+        aiops/checksum: bb118d8bd96bc351
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -473,9 +473,14 @@ data:
                 for n in sorted(READ & server.keys())]
 
 
-    READ_TOOLS = _load()
-    WRITE_TOOLS = []
-    ALL_TOOLS = READ_TOOLS
+    def reload():
+        """Retry loading (the MCP server may have been unreachable at startup). See toolsets.load(refresh=True)."""
+        global READ_TOOLS, ALL_TOOLS
+        READ_TOOLS = ALL_TOOLS = _load()
+
+
+    READ_TOOLS, WRITE_TOOLS, ALL_TOOLS = [], [], []
+    reload()
   auth.py: |
     """Authentication for the AI-ops pilot's HTTP surface (dashboard, API, chat), enabled when DASHBOARD_TOKEN
     is set - i.e. on the pilot, not on the interview demo agent.
@@ -571,8 +576,7 @@ data:
 
     log = logging.getLogger("aiops.checks")
     RESTART_WINDOW = dt.timedelta(minutes=15)
-    # Fleet bundle label for workloads that are broken on purpose (e.g. the demo's payments-api).
-    EXPECTED_UNHEALTHY = "aiops.lab/expected-unhealthy"
+    EXPECTED_UNHEALTHY = ds.EXPECTED_UNHEALTHY
 
 
     def _f(fingerprint, kind, severity, title, cluster=None, **evidence):
@@ -679,16 +683,33 @@ data:
             try:
                 pods = ds.problem_pods(cid)
             except Exception as e:  # noqa: BLE001 - one unreachable cluster must not stop the sweep
-                log.warning("downstream scan of %s failed: %s", cid, e)
+                _scan_failed(cid, cname, e)
                 continue
+            if _scan_failures.pop(cid, None):
+                log.info("downstream scan of %s (%s) works again", cname, cid)
             by_owner = {}
             for p in pods:
+                if p.get("expected"):  # broken on purpose (label EXPECTED_UNHEALTHY): not an incident
+                    continue
                 by_owner.setdefault((p["namespace"], p["owner"]), []).append(p)
             for (ns, owner), ps in by_owner.items():
                 out.append(_f(f"workload_unhealthy:{cid}:{ns}/{owner}", "workload_unhealthy", "warning",
                               f"{owner} in {ns} on {cname}: {ps[0]['reason']} ({len(ps)} pod(s), {ps[0]['restarts']} restarts)",
                               cluster=cname, cluster_id=cid, namespace=ns, owner=owner, pods=ps[:5]))
         return out
+
+
+    _scan_failures = {}  # cluster id -> last error text, so a cluster we cannot read is logged once, not every sweep
+
+
+    def _scan_failed(cid, cname, e):
+        status = getattr(e, "status", None)
+        msg = f"HTTP {status}" if status else f"{type(e).__name__}: {e}"
+        if _scan_failures.get(cid) != msg:
+            hint = " (aiops-responder is not bound to this cluster)" if status == 403 else ""
+            log.warning("downstream scan of %s (%s) failed: %s%s; logged again only if the error changes",
+                        cname, cid, msg, hint)
+        _scan_failures[cid] = msg
 
 
     def run_all():
@@ -760,46 +781,47 @@ data:
     \ cooldown ${st.cooldown_minutes}m`],\n      [\"auto-approve\", st.auto_approve === \"low\" ? `LOW risk after ${st.veto_minutes}m\
     \ veto window` : \"off\"],\n      [\"slack\", st.notify ? \"on\" : \"off\"],\n    ].map(([k, v]) => `<span class=\"chip\"\
     >${esc(k)} <b>${esc(v)}</b></span>`).join(\"\") +\n      (ls.error ? `<span class=\"chip\" style=\"color:var(--crit)\"\
-    >sweep error: ${esc(ls.error)}</span>` : \"\");\n    $(\"incidents\").innerHTML = incs.length ? incs.map(card).join(\"\
-    \") : `<div class=\"empty\">No incidents in the last 24h.</div>`;\n    document.querySelectorAll(\".inc-head\").forEach((h)\
-    \ => h.onclick = () => {\n      const c = h.parentElement, id = c.dataset.id; c.classList.toggle(\"open\");\n      c.classList.contains(\"\
-    open\") ? openIds.add(id) : openIds.delete(id); });\n    document.querySelectorAll(\"[data-decide]\").forEach((b) => b.onclick\
-    \ = (e) => { e.stopPropagation();\n      decide(b.dataset.id, b.dataset.decide === \"approve\"); });\n    document.querySelectorAll(\"\
-    [data-retriage]\").forEach((b) => b.onclick = async (e) => { e.stopPropagation();\n      b.disabled = true; say(`Re-triaging\
-    \ #${b.dataset.retriage}...`);\n      try { await post(`/api/incidents/${b.dataset.retriage}/retriage`); say(\"Re-triaged.\"\
-    ); } catch (err) { say(err.message); }\n      refresh(); });\n    $(\"actions\").innerHTML = acts.length ? acts.map((a)\
-    \ => `<tr><td>${esc(ago(a.at))}</td><td>${esc(a.incident_id ? \"#\" + a.incident_id : \"-\")}</td>\n      <td>${esc(a.tool)}\
-    \ ${esc(JSON.stringify(a.args))}</td><td>${esc(a.decision)}</td><td>${esc(a.decided_by)}</td>\n      <td>${esc((a.result\
-    \ || \"\").slice(0, 160))}</td></tr>`).join(\"\") : `<tr><td colspan=\"6\" class=\"empty\">No actions yet.</td></tr>`;\n\
-    \  } catch (e) { say(`Refresh failed: ${e.message}`); }\n}\n\nfunction card(i) {\n  const pa = i.proposed_action, open\
-    \ = openIds.has(String(i.id)) ? \" open\" : \"\";\n  const actions = pa && pa.actions ? pa.actions.map((a) => `${a.tool}(${JSON.stringify(a.args)})`\
-    \ +\n    (a.preview ? `\\n\\nDRY-RUN PREVIEW (Rancher MCP plan):\\n${a.preview}` : \"\")).join(\"\\n\\n\") : \"\";\n \
-    \ return `<div class=\"card${open}\" data-id=\"${i.id}\" id=\"incident-${i.id}\">\n    <div class=\"inc-head\">\n    \
-    \  <div class=\"sev ${esc(i.severity)}\">${esc(i.severity)}<div class=\"meta\">#${i.id}</div></div>\n      <div><div class=\"\
-    title\">${esc(i.title)}</div>\n        <div class=\"meta\">${esc(i.kind)} \xB7 ${esc(i.cluster || \"-\")} \xB7 first ${esc(ago(i.first_seen))}\
-    \ \xB7 last ${esc(ago(i.last_seen))}\n        ${i.resolved_at ? \" \xB7 resolved \" + esc(ago(i.resolved_at)) + \" (\"\
-    \ + esc(i.resolution) + \")\" : \"\"}</div></div>\n      <span>${i.risk ? `<span class=\"risk ${esc(i.risk)}\">${esc(i.risk)}</span>\
-    \ ` : \"\"}<span class=\"status ${esc(i.status)}\">${esc(i.status.replace(\"_\", \" \"))}</span></span>\n    </div>\n\
-    \    <div class=\"inc-body\">\n      ${i.status === \"awaiting_approval\" ? `<div class=\"label\">Proposed action (${esc(i.risk\
-    \ || \"?\")} risk - waiting for approval)</div><pre>${esc(actions)}</pre>\n        <div class=\"approve\"><button class=\"\
-    primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve</button>\n        <button class=\"danger\" data-decide=\"\
-    reject\" data-id=\"${i.id}\">Reject</button></div>` : \"\"}\n      ${i.status === \"auto_pending\" ? `<div class=\"label\"\
-    >Low-risk action - runs automatically ${esc(until(i.auto_execute_at))} unless vetoed</div><pre>${esc(actions)}</pre>\n\
-    \        <div class=\"approve\"><button class=\"primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve now</button>\n\
-    \        <button class=\"danger\" data-decide=\"reject\" data-id=\"${i.id}\">Veto</button></div>` : \"\"}\n      <div\
-    \ class=\"label\">Agent analysis</div><pre>${esc(i.summary || (i.status === \"open\" ? \"Waiting for triage...\" : \"\
-    -\"))}</pre>\n      ${i.status === \"escalated\" ? `<div class=\"label\" style=\"color:var(--crit)\">${esc(i.resolution)}</div>`\
-    \ : \"\"}\n      <div class=\"label\">Detector evidence</div><pre>${esc(JSON.stringify(i.evidence, null, 2))}</pre>\n\
-    \      ${!i.resolved_at && [\"triaged\", \"open\", \"escalated\"].includes(i.status) ?\n        `<button data-retriage=\"\
-    ${i.id}\">Re-triage with the agent</button>` : \"\"}\n      <div class=\"meta\">LangSmith: filter by tag incident-${i.id}</div>\n\
-    \    </div></div>`;\n}\n\nasync function decide(id, approve) {\n  const who = $(\"who\").value.trim();\n  if (!who) {\
-    \ say(\"Enter your name first - approvals are audited.\"); return; }\n  say(`${approve ? \"Approving\" : \"Rejecting\"\
-    } #${id}...`);\n  try { await post(`/api/incidents/${id}/decision`, { approve, by: who });\n        say(`#${id} ${approve\
-    \ ? \"approved - fix executed, verifying on next sweeps\" : \"rejected\"}.`); }\n  catch (e) { say(`Failed: ${e.message}`);\
-    \ }\n  refresh();\n}\n\n$(\"logout\").onclick = async () => { await fetch(\"/logout\", { method: \"POST\" }); location.href\
-    \ = \"/login\"; };\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping (new incidents\
-    \ are triaged by the agent; can take a minute)...\");\n  try { const s = await post(\"/api/sweep\"); say(`Sweep done:\
-    \ ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }\n  catch (e) { say(`Sweep\
+    >sweep error: ${esc(ls.error)}</span>` : \"\") +\n      ((st.missing_toolsets || []).length ? `<span class=\"chip\" style=\"\
+    color:var(--crit)\">MCP unavailable (retrying): ${esc(st.missing_toolsets.join(\", \"))}</span>` : \"\");\n    $(\"incidents\"\
+    ).innerHTML = incs.length ? incs.map(card).join(\"\") : `<div class=\"empty\">No incidents in the last 24h.</div>`;\n\
+    \    document.querySelectorAll(\".inc-head\").forEach((h) => h.onclick = () => {\n      const c = h.parentElement, id\
+    \ = c.dataset.id; c.classList.toggle(\"open\");\n      c.classList.contains(\"open\") ? openIds.add(id) : openIds.delete(id);\
+    \ });\n    document.querySelectorAll(\"[data-decide]\").forEach((b) => b.onclick = (e) => { e.stopPropagation();\n   \
+    \   decide(b.dataset.id, b.dataset.decide === \"approve\"); });\n    document.querySelectorAll(\"[data-retriage]\").forEach((b)\
+    \ => b.onclick = async (e) => { e.stopPropagation();\n      b.disabled = true; say(`Re-triaging #${b.dataset.retriage}...`);\n\
+    \      try { await post(`/api/incidents/${b.dataset.retriage}/retriage`); say(\"Re-triaged.\"); } catch (err) { say(err.message);\
+    \ }\n      refresh(); });\n    $(\"actions\").innerHTML = acts.length ? acts.map((a) => `<tr><td>${esc(ago(a.at))}</td><td>${esc(a.incident_id\
+    \ ? \"#\" + a.incident_id : \"-\")}</td>\n      <td>${esc(a.tool)} ${esc(JSON.stringify(a.args))}</td><td>${esc(a.decision)}</td><td>${esc(a.decided_by)}</td>\n\
+    \      <td>${esc((a.result || \"\").slice(0, 160))}</td></tr>`).join(\"\") : `<tr><td colspan=\"6\" class=\"empty\">No\
+    \ actions yet.</td></tr>`;\n  } catch (e) { say(`Refresh failed: ${e.message}`); }\n}\n\nfunction card(i) {\n  const pa\
+    \ = i.proposed_action, open = openIds.has(String(i.id)) ? \" open\" : \"\";\n  const actions = pa && pa.actions ? pa.actions.map((a)\
+    \ => `${a.tool}(${JSON.stringify(a.args)})` +\n    (a.preview ? `\\n\\nDRY-RUN PREVIEW (Rancher MCP plan):\\n${a.preview}`\
+    \ : \"\")).join(\"\\n\\n\") : \"\";\n  return `<div class=\"card${open}\" data-id=\"${i.id}\" id=\"incident-${i.id}\"\
+    >\n    <div class=\"inc-head\">\n      <div class=\"sev ${esc(i.severity)}\">${esc(i.severity)}<div class=\"meta\">#${i.id}</div></div>\n\
+    \      <div><div class=\"title\">${esc(i.title)}</div>\n        <div class=\"meta\">${esc(i.kind)} \xB7 ${esc(i.cluster\
+    \ || \"-\")} \xB7 first ${esc(ago(i.first_seen))} \xB7 last ${esc(ago(i.last_seen))}\n        ${i.resolved_at ? \" \xB7\
+    \ resolved \" + esc(ago(i.resolved_at)) + \" (\" + esc(i.resolution) + \")\" : \"\"}</div></div>\n      <span>${i.risk\
+    \ ? `<span class=\"risk ${esc(i.risk)}\">${esc(i.risk)}</span> ` : \"\"}<span class=\"status ${esc(i.status)}\">${esc(i.status.replace(\"\
+    _\", \" \"))}</span></span>\n    </div>\n    <div class=\"inc-body\">\n      ${i.status === \"awaiting_approval\" ? `<div\
+    \ class=\"label\">Proposed action (${esc(i.risk || \"?\")} risk - waiting for approval)</div><pre>${esc(actions)}</pre>\n\
+    \        <div class=\"approve\"><button class=\"primary\" data-decide=\"approve\" data-id=\"${i.id}\">Approve</button>\n\
+    \        <button class=\"danger\" data-decide=\"reject\" data-id=\"${i.id}\">Reject</button></div>` : \"\"}\n      ${i.status\
+    \ === \"auto_pending\" ? `<div class=\"label\">Low-risk action - runs automatically ${esc(until(i.auto_execute_at))} unless\
+    \ vetoed</div><pre>${esc(actions)}</pre>\n        <div class=\"approve\"><button class=\"primary\" data-decide=\"approve\"\
+    \ data-id=\"${i.id}\">Approve now</button>\n        <button class=\"danger\" data-decide=\"reject\" data-id=\"${i.id}\"\
+    >Veto</button></div>` : \"\"}\n      <div class=\"label\">Agent analysis</div><pre>${esc(i.summary || (i.status === \"\
+    open\" ? \"Waiting for triage...\" : \"-\"))}</pre>\n      ${i.status === \"escalated\" ? `<div class=\"label\" style=\"\
+    color:var(--crit)\">${esc(i.resolution)}</div>` : \"\"}\n      <div class=\"label\">Detector evidence</div><pre>${esc(JSON.stringify(i.evidence,\
+    \ null, 2))}</pre>\n      ${!i.resolved_at && [\"triaged\", \"open\", \"escalated\"].includes(i.status) ?\n        `<button\
+    \ data-retriage=\"${i.id}\">Re-triage with the agent</button>` : \"\"}\n      <div class=\"meta\">LangSmith: filter by\
+    \ tag incident-${i.id}</div>\n    </div></div>`;\n}\n\nasync function decide(id, approve) {\n  const who = $(\"who\").value.trim();\n\
+    \  if (!who) { say(\"Enter your name first - approvals are audited.\"); return; }\n  say(`${approve ? \"Approving\" :\
+    \ \"Rejecting\"} #${id}...`);\n  try { await post(`/api/incidents/${id}/decision`, { approve, by: who });\n        say(`#${id}\
+    \ ${approve ? \"approved - fix executed, verifying on next sweeps\" : \"rejected\"}.`); }\n  catch (e) { say(`Failed:\
+    \ ${e.message}`); }\n  refresh();\n}\n\n$(\"logout\").onclick = async () => { await fetch(\"/logout\", { method: \"POST\"\
+    \ }); location.href = \"/login\"; };\n$(\"sweep\").onclick = async () => {\n  $(\"sweep\").disabled = true; say(\"Sweeping\
+    \ (new incidents are triaged by the agent; can take a minute)...\");\n  try { const s = await post(\"/api/sweep\"); say(`Sweep\
+    \ done: ${s.findings} findings, ${s.opened} new, ${s.resolved} resolved, ${s.triaged} triaged.`); }\n  catch (e) { say(`Sweep\
     \ failed: ${e.message}`); }\n  $(\"sweep\").disabled = false; refresh();\n};\nrefresh(); setInterval(refresh, 15000);\n\
     </script>\n</body>\n</html>\n"
   downstream_tools.py: |
@@ -831,6 +853,9 @@ data:
     PROBLEM_REASONS = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError",
                        "CreateContainerError", "InvalidImageName", "RunContainerError"}
     PENDING_AFTER = dt.timedelta(minutes=10)
+    # Label (on Fleet bundles and on pods) for things broken on purpose, e.g. the demo's payments-api: the monitor
+    # ignores them; the chat tools still report them.
+    EXPECTED_UNHEALTHY = "aiops.lab/expected-unhealthy"
     _cache = {}
 
 
@@ -887,7 +912,8 @@ data:
                 reason = "Pending>10m"
             if reason:
                 out.append({"namespace": p.metadata.namespace, "pod": p.metadata.name, "owner": _owner(p),
-                            "reason": reason, "restarts": sum(s.restart_count for s in cs)})
+                            "reason": reason, "restarts": sum(s.restart_count for s in cs),
+                            "expected": (p.metadata.labels or {}).get(EXPECTED_UNHEALTHY) == "true"})
         return out
 
 
@@ -998,8 +1024,7 @@ data:
     from langgraph.graph import END, START, MessagesState, StateGraph
     from langgraph.types import interrupt
 
-    from app import policy
-    from app.toolsets import ALL_TOOLS, PREVIEWS, WRITE_TOOLS  # chosen by TOOLSETS
+    from app import policy, toolsets
 
     SYSTEM = (
         "You are an operations assistant for a SUSE Rancher lab (Rancher Manager, RKE2, Harvester, Fleet). "
@@ -1018,10 +1043,28 @@ data:
     # Model-specific additions, e.g. "/no_think" to turn off Qwen3 thinking mode on local models.
     SYSTEM_EXTRA = os.environ.get("SYSTEM_PROMPT_EXTRA", "")
 
-    WRITE_NAMES = {t.name for t in WRITE_TOOLS}
-    # observe mode: the model is never even offered a write tool
-    ACTIVE_TOOLS = [t for t in ALL_TOOLS if policy.MODE != "observe" or t.name not in WRITE_NAMES]
-    TOOLS_BY_NAME = {t.name: t for t in ACTIVE_TOOLS}
+    WRITE_NAMES, ACTIVE_TOOLS, TOOLS_BY_NAME, PREVIEWS = set(), [], {}, {}
+
+
+    def set_tools(all_tools, write_tools, previews):
+        """Install the agent's tools (chosen by TOOLSETS). Graphs built afterwards bind the new set."""
+        global WRITE_NAMES, ACTIVE_TOOLS, TOOLS_BY_NAME, PREVIEWS
+        WRITE_NAMES = {t.name for t in write_tools}
+        # observe mode: the model is never even offered a write tool
+        ACTIVE_TOOLS = [t for t in all_tools if policy.MODE != "observe" or t.name not in WRITE_NAMES]
+        TOOLS_BY_NAME = {t.name: t for t in ACTIVE_TOOLS}
+        PREVIEWS = previews
+
+
+    def reload_tools():
+        """Retry MCP toolsets that were unreachable at startup. Returns True if the tool set changed (then rebuild
+        the graph with build_graph so the model is offered the new tools)."""
+        before = set(TOOLS_BY_NAME)
+        set_tools(*toolsets.load(refresh=True))
+        return set(TOOLS_BY_NAME) != before
+
+
+    set_tools(toolsets.ALL_TOOLS, toolsets.WRITE_TOOLS, toolsets.PREVIEWS)
 
 
     def default_model():
@@ -1358,8 +1401,15 @@ data:
         return preview
 
 
-    READ_TOOLS, WRITE_TOOLS, PREVIEWS = _load()
-    ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
+    def reload():
+        """Retry loading (the MCP server may have been down when the pod started). See toolsets.load(refresh=True)."""
+        global READ_TOOLS, WRITE_TOOLS, PREVIEWS, ALL_TOOLS
+        READ_TOOLS, WRITE_TOOLS, PREVIEWS = _load()
+        ALL_TOOLS = READ_TOOLS + WRITE_TOOLS
+
+
+    READ_TOOLS, WRITE_TOOLS, PREVIEWS, ALL_TOOLS = [], [], {}, []
+    reload()
   monitor.py: |
     """AI-ops monitor loop: detect (deterministic) -> dedupe (Postgres) -> triage (LLM agent with remediation
     runbooks, new incidents only) -> remediate with approvals -> verify on later sweeps.
@@ -2124,8 +2174,9 @@ data:
     from psycopg_pool import ConnectionPool
     from pydantic import BaseModel
 
-    from app import actions, auth, monitor, notify, policy, store
-    from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
+    from app import actions, auth, monitor, notify, policy, store, toolsets
+    from app import graph as agent_graph
+    from app.graph import build_graph
 
     log = logging.getLogger("aiops.server")
     # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
@@ -2147,6 +2198,23 @@ data:
             await asyncio.sleep(monitor.SWEEP_SECONDS)
 
 
+    async def _tools_loop():
+        """MCP servers that were down when this pod started (e.g. after a cluster reboot) are retried with backoff
+        (30s doubling to 15m) until they load; then the graph is rebuilt with the new tools. Paused approvals are
+        unaffected: they live in the Postgres checkpointer, not in the graph object."""
+        delay = 30
+        while toolsets.missing_mcp():
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 900)
+            try:
+                if await asyncio.to_thread(agent_graph.reload_tools):
+                    state["graph"] = build_graph(checkpointer=state["saver"])
+                    log.info("tools reloaded: %d tools (still missing: %s)", len(agent_graph.ACTIVE_TOOLS),
+                             toolsets.missing_mcp() or "none")
+            except Exception:  # noqa: BLE001 - keep retrying
+                log.exception("reloading MCP tools failed")
+
+
     async def _executor_loop():
         """Run LOW-risk actions whose veto window has expired (claimed row-by-row, safe with replicas)."""
         while True:
@@ -2164,10 +2232,13 @@ data:
         saver = PostgresSaver(pool)
         saver.setup()  # creates checkpoint tables on first start (idempotent)
         store.configure(pool)  # incident/audit tables (idempotent)
-        state.update(pool=pool, graph=build_graph(checkpointer=saver))
+        state.update(pool=pool, saver=saver, graph=build_graph(checkpointer=saver))
         tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
+        if toolsets.missing_mcp():
+            log.warning("MCP toolsets without tools at startup: %s - retrying in the background", toolsets.missing_mcp())
+            tasks.append(asyncio.create_task(_tools_loop()))
         log.info("started: toolsets=%s mode=%s auto_approve=%s veto=%sm notify=%s monitor=%s tools=%d", TOOLSETS,
-                 policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(ACTIVE_TOOLS))
+                 policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(agent_graph.ACTIVE_TOOLS))
         yield
         for t in tasks:
             t.cancel()
@@ -2312,8 +2383,9 @@ data:
         from app import downstream_tools
         return {"mode": policy.MODE, "monitor": MONITOR, "toolsets": TOOLSETS,
                 "sweep_seconds": monitor.SWEEP_SECONDS, "downstream": downstream_tools.configured(),
-                "write_tools": sorted(WRITE_NAMES) if policy.MODE != "observe" else [],
-                "tools": sorted(t.name for t in ACTIVE_TOOLS),
+                "write_tools": sorted(agent_graph.WRITE_NAMES) if policy.MODE != "observe" else [],
+                "tools": sorted(t.name for t in agent_graph.ACTIVE_TOOLS),
+                "missing_toolsets": toolsets.missing_mcp(),
                 "cooldown_minutes": policy.COOLDOWN_MINUTES, "max_actions_per_hour": policy.MAX_ACTIONS_PER_HOUR,
                 "auto_approve": policy.AUTO_APPROVE, "veto_minutes": policy.VETO_MINUTES, "notify": notify.enabled(),
                 "last_sweep": store.last_sweep(), "pod": os.environ.get("HOSTNAME")}
@@ -2364,7 +2436,9 @@ data:
 
     Lives in the same database as the LangGraph checkpointer. One active incident per
     fingerprint (partial unique index); a finding that disappears resolves its incident, and
-    one that comes back opens a new incident.
+    one that comes back opens a new incident - unless it is flapping: a finding that returns within
+    AIOPS_FLAP_HOURS of clearing on its own reopens that incident (its analysis kept, counted in `reopened`)
+    instead of opening a new one, so a flapping workload costs one LLM triage, not one per flap.
 
     Incident status lifecycle:
       open -> triaging -> triaged                       (root cause written, no action proposed)
@@ -2374,6 +2448,7 @@ data:
       any active status -> resolved                     (condition cleared on its own)
     """
     import json
+    import os
 
     SCHEMA = """
     CREATE TABLE IF NOT EXISTS aiops_incidents (
@@ -2401,6 +2476,7 @@ data:
     ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_execute_at TIMESTAMPTZ;
     ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_executed BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+    ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS reopened INT NOT NULL DEFAULT 0;
     CREATE TABLE IF NOT EXISTS aiops_actions (
       id          BIGSERIAL PRIMARY KEY,
       at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -2421,6 +2497,7 @@ data:
     );
     """
     ACTIVE = "resolved_at IS NULL"
+    FLAP_HOURS = float(os.environ.get("AIOPS_FLAP_HOURS", "6"))
     _pool = None
 
 
@@ -2459,7 +2536,7 @@ data:
             if row:
                 _q("UPDATE aiops_incidents SET last_seen=now(), title=%s, evidence=%s, severity=%s WHERE id=%s",
                    (f["title"], json.dumps(f["evidence"], default=str), f["severity"], row["id"]))
-            else:
+            elif not _reopen_flapping(f):
                 row = _q("""INSERT INTO aiops_incidents (fingerprint, kind, severity, cluster, title, evidence)
                             VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
                          (f["fingerprint"], f["kind"], f["severity"], f.get("cluster"), f["title"],
@@ -2475,6 +2552,25 @@ data:
                 resolved.append(_q("""UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s
                                       WHERE id=%s RETURNING *""", (why, inc["id"]), one=True))
         return new_ids, resolved
+
+
+    def _reopen_flapping(f):
+        """Reopen the incident this finding last had if it cleared ON ITS OWN within FLAP_HOURS. Its analysis is
+        kept (no new triage, no new notification); any old proposal is dropped, never re-run. Returns the id or None.
+        Incidents closed by a remediation are not reopened: a fix that did not hold deserves a fresh look."""
+        if FLAP_HOURS <= 0:
+            return None
+        row = _q("""UPDATE aiops_incidents SET resolved_at=NULL, resolution=NULL, last_seen=now(), updated_at=now(),
+                      title=%s, evidence=%s, severity=%s, reopened=reopened+1,
+                      status=CASE WHEN summary IS NULL OR summary LIKE 'triage failed%%' THEN 'open' ELSE 'triaged' END,
+                      proposed_action=NULL, risk=NULL, auto_execute_at=NULL, verify_sweeps=0
+                    WHERE id = (SELECT id FROM aiops_incidents WHERE fingerprint=%s AND resolved_at IS NOT NULL
+                                ORDER BY resolved_at DESC LIMIT 1)
+                      AND resolution='condition cleared' AND resolved_at > now() - make_interval(secs => %s)
+                    RETURNING id""",
+                 (f["title"], json.dumps(f["evidence"], default=str), f["severity"], f["fingerprint"],
+                  FLAP_HOURS * 3600), one=True)
+        return row and row["id"]
 
 
     def claim(incident_id, from_statuses):
@@ -2592,8 +2688,14 @@ data:
     import os
 
 
-    def load(names=None):
-        names = names or [s.strip() for s in os.environ.get("TOOLSETS", "k8s").split(",") if s.strip()]
+    def requested():
+        return [s.strip() for s in os.environ.get("TOOLSETS", "k8s").split(",") if s.strip()]
+
+
+    def load(names=None, refresh=False):
+        """(tools, write tools, previews). refresh=True retries MCP toolsets that came up empty (server down at
+        startup); the others are static."""
+        names = names or requested()
         tools, writes, previews = [], [], {}
         for name in names:
             if name == "k8s":
@@ -2608,6 +2710,8 @@ data:
                 from app import appco_tools as m
             else:
                 raise ValueError(f"unknown toolset '{name}' (expected k8s, rancher, downstream, rancher_mcp or appco)")
+            if refresh and name in MCP_TOOLSETS and not m.ALL_TOOLS:
+                m.reload()
             tools += m.ALL_TOOLS
             writes += m.WRITE_TOOLS
             previews.update(getattr(m, "PREVIEWS", {}))
@@ -2618,6 +2722,15 @@ data:
         return tools, writes, previews
 
 
+    def missing_mcp():
+        """Requested MCP toolsets that currently offer no tools (server was unreachable, or credentials missing)."""
+        import importlib
+
+        return [n for n in requested() if n in MCP_TOOLSETS
+                and not importlib.import_module(f"app.{MCP_TOOLSETS[n]}").ALL_TOOLS]
+
+
+    MCP_TOOLSETS = {"rancher_mcp": "mcp_tools", "appco": "appco_tools"}
     OVERLAPPED_BY_MCP = {"downstream_list_pods", "downstream_get_warning_events", "downstream_get_pod_logs"}
 
 
