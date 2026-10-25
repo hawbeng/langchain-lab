@@ -27,17 +27,20 @@ spec:
           image: nginx:1.30.5-alpine
           resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
 ---
-# A deliberately broken workload for the agent to diagnose (CrashLoopBackOff)
+# A deliberately broken workload for the agent to diagnose (CrashLoopBackOff).
+# aiops.lab/expected-unhealthy: the AI-ops pilot's monitor ignores pods with this label (chat tools still see them),
+# so a fault that is broken on purpose never opens incidents or spends LLM calls.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: payments-api
   namespace: demo
+  labels: {aiops.lab/expected-unhealthy: "true"}
 spec:
   replicas: 1
   selector: {matchLabels: {app: payments-api}}
   template:
-    metadata: {labels: {app: payments-api}}
+    metadata: {labels: {app: payments-api, aiops.lab/expected-unhealthy: "true"}}
     spec:
       containers:
         - name: api

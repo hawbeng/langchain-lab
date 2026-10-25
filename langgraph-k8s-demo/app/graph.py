@@ -16,8 +16,7 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
-from app import policy
-from app.toolsets import ALL_TOOLS, PREVIEWS, WRITE_TOOLS  # chosen by TOOLSETS
+from app import policy, toolsets
 
 SYSTEM = (
     "You are an operations assistant for a SUSE Rancher lab (Rancher Manager, RKE2, Harvester, Fleet). "
@@ -36,10 +35,28 @@ SYSTEM = (
 # Model-specific additions, e.g. "/no_think" to turn off Qwen3 thinking mode on local models.
 SYSTEM_EXTRA = os.environ.get("SYSTEM_PROMPT_EXTRA", "")
 
-WRITE_NAMES = {t.name for t in WRITE_TOOLS}
-# observe mode: the model is never even offered a write tool
-ACTIVE_TOOLS = [t for t in ALL_TOOLS if policy.MODE != "observe" or t.name not in WRITE_NAMES]
-TOOLS_BY_NAME = {t.name: t for t in ACTIVE_TOOLS}
+WRITE_NAMES, ACTIVE_TOOLS, TOOLS_BY_NAME, PREVIEWS = set(), [], {}, {}
+
+
+def set_tools(all_tools, write_tools, previews):
+    """Install the agent's tools (chosen by TOOLSETS). Graphs built afterwards bind the new set."""
+    global WRITE_NAMES, ACTIVE_TOOLS, TOOLS_BY_NAME, PREVIEWS
+    WRITE_NAMES = {t.name for t in write_tools}
+    # observe mode: the model is never even offered a write tool
+    ACTIVE_TOOLS = [t for t in all_tools if policy.MODE != "observe" or t.name not in WRITE_NAMES]
+    TOOLS_BY_NAME = {t.name: t for t in ACTIVE_TOOLS}
+    PREVIEWS = previews
+
+
+def reload_tools():
+    """Retry MCP toolsets that were unreachable at startup. Returns True if the tool set changed (then rebuild
+    the graph with build_graph so the model is offered the new tools)."""
+    before = set(TOOLS_BY_NAME)
+    set_tools(*toolsets.load(refresh=True))
+    return set(TOOLS_BY_NAME) != before
+
+
+set_tools(toolsets.ALL_TOOLS, toolsets.WRITE_TOOLS, toolsets.PREVIEWS)
 
 
 def default_model():

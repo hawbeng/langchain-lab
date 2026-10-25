@@ -2,7 +2,9 @@
 
 Lives in the same database as the LangGraph checkpointer. One active incident per
 fingerprint (partial unique index); a finding that disappears resolves its incident, and
-one that comes back opens a new incident.
+one that comes back opens a new incident - unless it is flapping: a finding that returns within
+AIOPS_FLAP_HOURS of clearing on its own reopens that incident (its analysis kept, counted in `reopened`)
+instead of opening a new one, so a flapping workload costs one LLM triage, not one per flap.
 
 Incident status lifecycle:
   open -> triaging -> triaged                       (root cause written, no action proposed)
@@ -12,6 +14,7 @@ Incident status lifecycle:
   any active status -> resolved                     (condition cleared on its own)
 """
 import json
+import os
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS aiops_incidents (
@@ -39,6 +42,7 @@ ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS risk TEXT;
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_execute_at TIMESTAMPTZ;
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS auto_executed BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+ALTER TABLE aiops_incidents ADD COLUMN IF NOT EXISTS reopened INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS aiops_actions (
   id          BIGSERIAL PRIMARY KEY,
   at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -59,6 +63,7 @@ CREATE TABLE IF NOT EXISTS aiops_sweeps (
 );
 """
 ACTIVE = "resolved_at IS NULL"
+FLAP_HOURS = float(os.environ.get("AIOPS_FLAP_HOURS", "6"))
 _pool = None
 
 
@@ -97,7 +102,7 @@ def reconcile(findings):
         if row:
             _q("UPDATE aiops_incidents SET last_seen=now(), title=%s, evidence=%s, severity=%s WHERE id=%s",
                (f["title"], json.dumps(f["evidence"], default=str), f["severity"], row["id"]))
-        else:
+        elif not _reopen_flapping(f):
             row = _q("""INSERT INTO aiops_incidents (fingerprint, kind, severity, cluster, title, evidence)
                         VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
                      (f["fingerprint"], f["kind"], f["severity"], f.get("cluster"), f["title"],
@@ -113,6 +118,25 @@ def reconcile(findings):
             resolved.append(_q("""UPDATE aiops_incidents SET resolved_at=now(), status='resolved', resolution=%s
                                   WHERE id=%s RETURNING *""", (why, inc["id"]), one=True))
     return new_ids, resolved
+
+
+def _reopen_flapping(f):
+    """Reopen the incident this finding last had if it cleared ON ITS OWN within FLAP_HOURS. Its analysis is
+    kept (no new triage, no new notification); any old proposal is dropped, never re-run. Returns the id or None.
+    Incidents closed by a remediation are not reopened: a fix that did not hold deserves a fresh look."""
+    if FLAP_HOURS <= 0:
+        return None
+    row = _q("""UPDATE aiops_incidents SET resolved_at=NULL, resolution=NULL, last_seen=now(), updated_at=now(),
+                  title=%s, evidence=%s, severity=%s, reopened=reopened+1,
+                  status=CASE WHEN summary IS NULL OR summary LIKE 'triage failed%%' THEN 'open' ELSE 'triaged' END,
+                  proposed_action=NULL, risk=NULL, auto_execute_at=NULL, verify_sweeps=0
+                WHERE id = (SELECT id FROM aiops_incidents WHERE fingerprint=%s AND resolved_at IS NOT NULL
+                            ORDER BY resolved_at DESC LIMIT 1)
+                  AND resolution='condition cleared' AND resolved_at > now() - make_interval(secs => %s)
+                RETURNING id""",
+             (f["title"], json.dumps(f["evidence"], default=str), f["severity"], f["fingerprint"],
+              FLAP_HOURS * 3600), one=True)
+    return row and row["id"]
 
 
 def claim(incident_id, from_statuses):

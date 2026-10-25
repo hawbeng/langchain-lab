@@ -35,8 +35,9 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel
 
-from app import actions, auth, monitor, notify, policy, store
-from app.graph import ACTIVE_TOOLS, WRITE_NAMES, build_graph
+from app import actions, auth, monitor, notify, policy, store, toolsets
+from app import graph as agent_graph
+from app.graph import build_graph
 
 log = logging.getLogger("aiops.server")
 # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
@@ -58,6 +59,23 @@ async def _monitor_loop():
         await asyncio.sleep(monitor.SWEEP_SECONDS)
 
 
+async def _tools_loop():
+    """MCP servers that were down when this pod started (e.g. after a cluster reboot) are retried with backoff
+    (30s doubling to 15m) until they load; then the graph is rebuilt with the new tools. Paused approvals are
+    unaffected: they live in the Postgres checkpointer, not in the graph object."""
+    delay = 30
+    while toolsets.missing_mcp():
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 900)
+        try:
+            if await asyncio.to_thread(agent_graph.reload_tools):
+                state["graph"] = build_graph(checkpointer=state["saver"])
+                log.info("tools reloaded: %d tools (still missing: %s)", len(agent_graph.ACTIVE_TOOLS),
+                         toolsets.missing_mcp() or "none")
+        except Exception:  # noqa: BLE001 - keep retrying
+            log.exception("reloading MCP tools failed")
+
+
 async def _executor_loop():
     """Run LOW-risk actions whose veto window has expired (claimed row-by-row, safe with replicas)."""
     while True:
@@ -75,10 +93,13 @@ async def lifespan(_app):
     saver = PostgresSaver(pool)
     saver.setup()  # creates checkpoint tables on first start (idempotent)
     store.configure(pool)  # incident/audit tables (idempotent)
-    state.update(pool=pool, graph=build_graph(checkpointer=saver))
+    state.update(pool=pool, saver=saver, graph=build_graph(checkpointer=saver))
     tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
+    if toolsets.missing_mcp():
+        log.warning("MCP toolsets without tools at startup: %s - retrying in the background", toolsets.missing_mcp())
+        tasks.append(asyncio.create_task(_tools_loop()))
     log.info("started: toolsets=%s mode=%s auto_approve=%s veto=%sm notify=%s monitor=%s tools=%d", TOOLSETS,
-             policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(ACTIVE_TOOLS))
+             policy.MODE, policy.AUTO_APPROVE, policy.VETO_MINUTES, notify.enabled(), MONITOR, len(agent_graph.ACTIVE_TOOLS))
     yield
     for t in tasks:
         t.cancel()
@@ -223,8 +244,9 @@ def api_status():
     from app import downstream_tools
     return {"mode": policy.MODE, "monitor": MONITOR, "toolsets": TOOLSETS,
             "sweep_seconds": monitor.SWEEP_SECONDS, "downstream": downstream_tools.configured(),
-            "write_tools": sorted(WRITE_NAMES) if policy.MODE != "observe" else [],
-            "tools": sorted(t.name for t in ACTIVE_TOOLS),
+            "write_tools": sorted(agent_graph.WRITE_NAMES) if policy.MODE != "observe" else [],
+            "tools": sorted(t.name for t in agent_graph.ACTIVE_TOOLS),
+            "missing_toolsets": toolsets.missing_mcp(),
             "cooldown_minutes": policy.COOLDOWN_MINUTES, "max_actions_per_hour": policy.MAX_ACTIONS_PER_HOUR,
             "auto_approve": policy.AUTO_APPROVE, "veto_minutes": policy.VETO_MINUTES, "notify": notify.enabled(),
             "last_sweep": store.last_sweep(), "pod": os.environ.get("HOSTNAME")}

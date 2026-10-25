@@ -26,6 +26,9 @@ RANCHER_URL = os.environ.get("RANCHER_URL", "").rstrip("/")
 PROBLEM_REASONS = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError",
                    "CreateContainerError", "InvalidImageName", "RunContainerError"}
 PENDING_AFTER = dt.timedelta(minutes=10)
+# Label (on Fleet bundles and on pods) for things broken on purpose, e.g. the demo's payments-api: the monitor
+# ignores them; the chat tools still report them.
+EXPECTED_UNHEALTHY = "aiops.lab/expected-unhealthy"
 _cache = {}
 
 
@@ -82,7 +85,8 @@ def problem_pods(cluster):
             reason = "Pending>10m"
         if reason:
             out.append({"namespace": p.metadata.namespace, "pod": p.metadata.name, "owner": _owner(p),
-                        "reason": reason, "restarts": sum(s.restart_count for s in cs)})
+                        "reason": reason, "restarts": sum(s.restart_count for s in cs),
+                        "expected": (p.metadata.labels or {}).get(EXPECTED_UNHEALTHY) == "true"})
     return out
 
 
