@@ -19,6 +19,7 @@ MOCK = os.environ.get("K8S_MOCK") == "1"
 SYSTEM_NAMESPACES = ["cattle-system", "cattle-fleet-system", "cattle-fleet-local-system"]
 # Fleet agents check in about every 15 min; stale = missed two check-ins (avoids flapping).
 STALE_AFTER = dt.timedelta(minutes=35)
+LOG_LINE_CHARS = 200  # per distinct log message sent to the model
 # Controllers the agent may propose to restart (RBAC resourceNames match). Never rancher itself.
 RESTARTABLE = {"cattle-system": {"rancher-webhook", "system-upgrade-controller"},
                "cattle-fleet-system": {"fleet-controller", "gitjob", "helmops"}}
@@ -190,16 +191,19 @@ def get_fleet_status() -> str:
     if MOCK:
         return ("gitrepo fleet-local/fleet-examples repo=https://github.com/x/y.git@main ready=1/1\n"
                 "cluster fleet-default/c-wrv5l bundles=1/1 agent last seen 3d ago STALE")
-    out = []
+    out, healthy_clusters = [], 0
     for g in _list(FLEET, "gitrepos"):
         s, sp = g.get("status", {}), g.get("spec", {})
         bad = [x for x in s.get("conditions", []) or []
                if (x.get("type") in ("Ready", "Accepted", "GitPolling") and x.get("status") != "True")
                or (x.get("type") == "Stalled" and x.get("status") == "True")]
-        out.append(f"gitrepo {g['metadata']['namespace']}/{g['metadata']['name']} repo={sp.get('repo')}@{sp.get('branch', '?')} "
-                   f"paths={sp.get('paths')} commit={(s.get('commit') or '?')[:8]} "
-                   f"ready={s.get('display', {}).get('readyBundleDeployments', '?')} "
-                   f"forceSyncGeneration={sp.get('forceSyncGeneration', 0)}"
+        ref = f"gitrepo {g['metadata']['namespace']}/{g['metadata']['name']}"
+        ready, commit = s.get("display", {}).get("readyBundleDeployments", "?"), (s.get("commit") or "?")[:8]
+        if not bad:  # healthy: one short line; repo/paths only matter when something is wrong
+            out.append(f"{ref} ready={ready} commit={commit}")
+            continue
+        out.append(f"{ref} repo={sp.get('repo')}@{sp.get('branch', '?')} paths={sp.get('paths')} commit={commit} "
+                   f"ready={ready} forceSyncGeneration={sp.get('forceSyncGeneration', 0)}"
                    + "".join(f"\n  {x['type']}={x['status']} {(x.get('message') or '')[:200]}" for x in bad))
     for b in _list(FLEET, "bundles"):
         rc = b.get("status", {}).get("display", {}).get("readyClusters", "")
@@ -208,9 +212,14 @@ def get_fleet_status() -> str:
             out.append(f"bundle NOT READY {b['metadata']['namespace']}/{b['metadata']['name']} ready={rc} {(msg or '')[:200]}")
     for f in _list(FLEET, "clusters"):
         last = f.get("status", {}).get("agent", {}).get("lastSeen")
-        out.append(f"cluster {f['metadata']['namespace']}/{f['metadata']['name']} "
-                   f"bundles_ready={f.get('status', {}).get('display', {}).get('readyBundles', '?')} "
+        rb = f.get("status", {}).get("display", {}).get("readyBundles", "?")
+        if not _stale(last) and "/" in rb and rb.split("/")[0] == rb.split("/")[1]:
+            healthy_clusters += 1  # only problem clusters are listed one by one
+            continue
+        out.append(f"cluster {f['metadata']['namespace']}/{f['metadata']['name']} bundles_ready={rb} "
                    f"agent last seen {_ago(last)}" + (" STALE (reported status may be out of date)" if _stale(last) else ""))
+    if healthy_clusters:
+        out.append(f"{healthy_clusters} other Fleet clusters healthy (all bundles ready, agent checking in)")
     return "\n".join(out) or "no Fleet resources found"
 
 
@@ -244,14 +253,14 @@ def rancher_system_health() -> str:
 
 
 @tool
-def search_rancher_logs(pattern: str, minutes: int = 60, max_lines: int = 40) -> str:
+def search_rancher_logs(pattern: str, minutes: int = 60, max_lines: int = 15) -> str:
     """Search recent Rancher server logs (all rancher pods in cattle-system) for lines containing
     `pattern` (case-insensitive), e.g. a cluster ID like c-wrv5l, 'error', or 'websocket'. Use it to
     find evidence for disconnects or errors. Secret-looking values are redacted."""
     if MOCK:
         return "rancher-abc: [ERROR] error in remotedialer server: cluster c-wrv5l agent disconnected"
     core, _ = _clients()
-    minutes, max_lines = max(1, min(int(minutes), 1440)), max(1, min(int(max_lines), 200))
+    minutes, max_lines = max(1, min(int(minutes), 1440)), max(1, min(int(max_lines), 50))
     rx = re.compile(re.escape(pattern), re.I)
     hits = []
     for p in core.list_namespaced_pod("cattle-system", label_selector="app=rancher").items:
@@ -271,7 +280,7 @@ def search_rancher_logs(pattern: str, minutes: int = 60, max_lines: int = 40) ->
     for ln in hits:
         m = _LOG_TS.match(ln)
         ts, msg = (m.group(1), ln[m.end():]) if m else ("", ln)
-        g = groups.setdefault(msg[:300], [0, ts, ts])  # lines from several pods interleave: keep min/max
+        g = groups.setdefault(msg[:LOG_LINE_CHARS], [0, ts, ts])  # lines from several pods interleave: keep min/max
         g[0] += 1
         g[1], g[2] = (min(g[1], ts) if g[1] else ts) if ts else g[1], max(g[2], ts)
     rows = sorted(groups.items(), key=lambda kv: kv[1][2])[-max_lines:]  # most recently seen last

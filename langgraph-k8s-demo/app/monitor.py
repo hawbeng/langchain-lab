@@ -32,6 +32,10 @@ SWEEP_SECONDS = int(os.environ.get("AIOPS_SWEEP_SECONDS", "300"))
 EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
 MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
 VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
+# Tools never offered to automated triage (the prompt forbids them anyway; provisioning is for explicit human
+# requests in chat). Their definitions alone were ~30% of every triage model call.
+TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
+                            "mcp_createProject", "mcp_scaleClusterNodePool", "mcp_createKubernetesResource"})
 
 TRIAGE_PROMPT = """AUTOMATED INCIDENT #{id} [{severity}] {kind}
 Cluster: {cluster}
