@@ -39,6 +39,12 @@ from app import actions, auth, monitor, notify, policy, store, toolsets
 from app import graph as agent_graph
 from app.graph import build_graph
 
+
+def _build_graphs(saver):
+    """chat: every tool; triage (monitor, incident decisions, re-triage): without provisioning tools."""
+    return {"graph": build_graph(checkpointer=saver),
+            "triage_graph": build_graph(checkpointer=saver, exclude=monitor.TRIAGE_EXCLUDE)}
+
 log = logging.getLogger("aiops.server")
 # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
 logging.getLogger("langchain_google_genai._function_utils").setLevel(logging.ERROR)
@@ -53,7 +59,7 @@ async def _monitor_loop():
     await asyncio.sleep(20)  # let the pod settle before the first sweep
     while True:
         try:
-            await asyncio.to_thread(monitor.sweep, state["graph"], state["pool"])
+            await asyncio.to_thread(monitor.sweep, state["triage_graph"], state["pool"])
         except Exception:  # noqa: BLE001 - logged in sweep; keep the loop alive
             pass
         await asyncio.sleep(monitor.SWEEP_SECONDS)
@@ -69,7 +75,7 @@ async def _tools_loop():
         delay = min(delay * 2, 900)
         try:
             if await asyncio.to_thread(agent_graph.reload_tools):
-                state["graph"] = build_graph(checkpointer=state["saver"])
+                state.update(_build_graphs(state["saver"]))
                 log.info("tools reloaded: %d tools (still missing: %s)", len(agent_graph.ACTIVE_TOOLS),
                          toolsets.missing_mcp() or "none")
         except Exception:  # noqa: BLE001 - keep retrying
@@ -81,7 +87,7 @@ async def _executor_loop():
     while True:
         await asyncio.sleep(monitor.EXECUTOR_SECONDS)
         try:
-            await asyncio.to_thread(monitor.execute_due, state["graph"])
+            await asyncio.to_thread(monitor.execute_due, state["triage_graph"])
         except Exception:  # noqa: BLE001
             log.exception("auto-remediation executor failed")
 
@@ -93,7 +99,7 @@ async def lifespan(_app):
     saver = PostgresSaver(pool)
     saver.setup()  # creates checkpoint tables on first start (idempotent)
     store.configure(pool)  # incident/audit tables (idempotent)
-    state.update(pool=pool, saver=saver, graph=build_graph(checkpointer=saver))
+    state.update(pool=pool, saver=saver, **_build_graphs(saver))
     tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
     if toolsets.missing_mcp():
         log.warning("MCP toolsets without tools at startup: %s - retrying in the background", toolsets.missing_mcp())
@@ -265,7 +271,7 @@ def api_actions(limit: int = 50):
 @app.post("/api/sweep")
 def api_sweep():
     _authz()
-    stats = monitor.sweep(state["graph"], state["pool"])
+    stats = monitor.sweep(state["triage_graph"], state["pool"])
     if stats is None:
         raise HTTPException(409, "a sweep is already running")
     return stats
@@ -281,7 +287,7 @@ def api_decision(incident_id: int, body: DecisionIn):
     who = body.by.strip()[:80] or "unknown"
     if inc.get("auto_execute_at") and not body.approve:
         who = f"{who} (veto)"
-    return monitor.execute(state["graph"], inc, body.approve, by=who)
+    return monitor.execute(state["triage_graph"], inc, body.approve, by=who)
 
 
 @app.post("/api/incidents/{incident_id}/retriage")
@@ -290,5 +296,5 @@ def api_retriage(incident_id: int):
     inc = store.get(incident_id)
     if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
         raise HTTPException(409, "incident cannot be re-triaged in its current state")
-    monitor.triage(state["graph"], incident_id)
+    monitor.triage(state["triage_graph"], incident_id)
     return store.get(incident_id)

@@ -508,7 +508,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 9a1182a77d6682f6
+        aiops/checksum: a13c28e9da7332f6
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -1321,8 +1321,10 @@ data:
         return init_chat_model(os.environ.get("MODEL", "google_genai:gemini-2.5-flash"), temperature=0)
 
 
-    def build_graph(checkpointer=None, model=None):
-        llm = (model or default_model()).bind_tools(ACTIVE_TOOLS)
+    def build_graph(checkpointer=None, model=None, exclude=()):
+        """exclude: tool names NOT offered to the model (every tool definition is re-sent on every model call).
+        Excluded tools still execute if a checkpointed thread already asked for them."""
+        llm = (model or default_model()).bind_tools([t for t in ACTIVE_TOOLS if t.name not in exclude])
 
         def agent(state: MessagesState):
             return {"messages": [llm.invoke([SystemMessage(f"{SYSTEM} {SYSTEM_EXTRA}".strip()), *state["messages"]])]}
@@ -1504,7 +1506,9 @@ data:
     from langchain_core.tools import StructuredTool
 
     log = logging.getLogger("aiops.mcp")
-    MAX_CHARS = 6000
+    MAX_CHARS = 3000  # per MCP result: the whole history is re-sent on every model call
+    EMPTY = ("ERROR: the MCP server returned no data (it reports permission and TLS failures this way). "
+             "Do not retry it; use the Rancher or downstream_* tools instead.")
     _pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp")
 
 
@@ -1555,6 +1559,8 @@ data:
             out = json.dumps(_prune(data), separators=(",", ":"), default=str)
         except ValueError:
             pass
+        if out.strip() in ("", '""', "null", "[]", "{}"):
+            return EMPTY
         return out if len(out) <= MAX_CHARS else out[:MAX_CHARS] + f"\n... truncated ({len(out)} chars)"
 
 
@@ -1693,6 +1699,10 @@ data:
     EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
     MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
     VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
+    # Tools never offered to automated triage (the prompt forbids them anyway; provisioning is for explicit human
+    # requests in chat). Their definitions alone were ~30% of every triage model call.
+    TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
+                                "mcp_createProject", "mcp_scaleClusterNodePool", "mcp_createKubernetesResource"})
 
     TRIAGE_PROMPT = """AUTOMATED INCIDENT #{id} [{severity}] {kind}
     Cluster: {cluster}
@@ -2038,6 +2048,7 @@ data:
     SYSTEM_NAMESPACES = ["cattle-system", "cattle-fleet-system", "cattle-fleet-local-system"]
     # Fleet agents check in about every 15 min; stale = missed two check-ins (avoids flapping).
     STALE_AFTER = dt.timedelta(minutes=35)
+    LOG_LINE_CHARS = 200  # per distinct log message sent to the model
     # Controllers the agent may propose to restart (RBAC resourceNames match). Never rancher itself.
     RESTARTABLE = {"cattle-system": {"rancher-webhook", "system-upgrade-controller"},
                    "cattle-fleet-system": {"fleet-controller", "gitjob", "helmops"}}
@@ -2209,16 +2220,19 @@ data:
         if MOCK:
             return ("gitrepo fleet-local/fleet-examples repo=https://github.com/x/y.git@main ready=1/1\n"
                     "cluster fleet-default/c-wrv5l bundles=1/1 agent last seen 3d ago STALE")
-        out = []
+        out, healthy_clusters = [], 0
         for g in _list(FLEET, "gitrepos"):
             s, sp = g.get("status", {}), g.get("spec", {})
             bad = [x for x in s.get("conditions", []) or []
                    if (x.get("type") in ("Ready", "Accepted", "GitPolling") and x.get("status") != "True")
                    or (x.get("type") == "Stalled" and x.get("status") == "True")]
-            out.append(f"gitrepo {g['metadata']['namespace']}/{g['metadata']['name']} repo={sp.get('repo')}@{sp.get('branch', '?')} "
-                       f"paths={sp.get('paths')} commit={(s.get('commit') or '?')[:8]} "
-                       f"ready={s.get('display', {}).get('readyBundleDeployments', '?')} "
-                       f"forceSyncGeneration={sp.get('forceSyncGeneration', 0)}"
+            ref = f"gitrepo {g['metadata']['namespace']}/{g['metadata']['name']}"
+            ready, commit = s.get("display", {}).get("readyBundleDeployments", "?"), (s.get("commit") or "?")[:8]
+            if not bad:  # healthy: one short line; repo/paths only matter when something is wrong
+                out.append(f"{ref} ready={ready} commit={commit}")
+                continue
+            out.append(f"{ref} repo={sp.get('repo')}@{sp.get('branch', '?')} paths={sp.get('paths')} commit={commit} "
+                       f"ready={ready} forceSyncGeneration={sp.get('forceSyncGeneration', 0)}"
                        + "".join(f"\n  {x['type']}={x['status']} {(x.get('message') or '')[:200]}" for x in bad))
         for b in _list(FLEET, "bundles"):
             rc = b.get("status", {}).get("display", {}).get("readyClusters", "")
@@ -2227,9 +2241,14 @@ data:
                 out.append(f"bundle NOT READY {b['metadata']['namespace']}/{b['metadata']['name']} ready={rc} {(msg or '')[:200]}")
         for f in _list(FLEET, "clusters"):
             last = f.get("status", {}).get("agent", {}).get("lastSeen")
-            out.append(f"cluster {f['metadata']['namespace']}/{f['metadata']['name']} "
-                       f"bundles_ready={f.get('status', {}).get('display', {}).get('readyBundles', '?')} "
+            rb = f.get("status", {}).get("display", {}).get("readyBundles", "?")
+            if not _stale(last) and "/" in rb and rb.split("/")[0] == rb.split("/")[1]:
+                healthy_clusters += 1  # only problem clusters are listed one by one
+                continue
+            out.append(f"cluster {f['metadata']['namespace']}/{f['metadata']['name']} bundles_ready={rb} "
                        f"agent last seen {_ago(last)}" + (" STALE (reported status may be out of date)" if _stale(last) else ""))
+        if healthy_clusters:
+            out.append(f"{healthy_clusters} other Fleet clusters healthy (all bundles ready, agent checking in)")
         return "\n".join(out) or "no Fleet resources found"
 
 
@@ -2263,14 +2282,14 @@ data:
 
 
     @tool
-    def search_rancher_logs(pattern: str, minutes: int = 60, max_lines: int = 40) -> str:
+    def search_rancher_logs(pattern: str, minutes: int = 60, max_lines: int = 15) -> str:
         """Search recent Rancher server logs (all rancher pods in cattle-system) for lines containing
         `pattern` (case-insensitive), e.g. a cluster ID like c-wrv5l, 'error', or 'websocket'. Use it to
         find evidence for disconnects or errors. Secret-looking values are redacted."""
         if MOCK:
             return "rancher-abc: [ERROR] error in remotedialer server: cluster c-wrv5l agent disconnected"
         core, _ = _clients()
-        minutes, max_lines = max(1, min(int(minutes), 1440)), max(1, min(int(max_lines), 200))
+        minutes, max_lines = max(1, min(int(minutes), 1440)), max(1, min(int(max_lines), 50))
         rx = re.compile(re.escape(pattern), re.I)
         hits = []
         for p in core.list_namespaced_pod("cattle-system", label_selector="app=rancher").items:
@@ -2290,7 +2309,7 @@ data:
         for ln in hits:
             m = _LOG_TS.match(ln)
             ts, msg = (m.group(1), ln[m.end():]) if m else ("", ln)
-            g = groups.setdefault(msg[:300], [0, ts, ts])  # lines from several pods interleave: keep min/max
+            g = groups.setdefault(msg[:LOG_LINE_CHARS], [0, ts, ts])  # lines from several pods interleave: keep min/max
             g[0] += 1
             g[1], g[2] = (min(g[1], ts) if g[1] else ts) if ts else g[1], max(g[2], ts)
         rows = sorted(groups.items(), key=lambda kv: kv[1][2])[-max_lines:]  # most recently seen last
@@ -2426,6 +2445,12 @@ data:
     from app import graph as agent_graph
     from app.graph import build_graph
 
+
+    def _build_graphs(saver):
+        """chat: every tool; triage (monitor, incident decisions, re-triage): without provisioning tools."""
+        return {"graph": build_graph(checkpointer=saver),
+                "triage_graph": build_graph(checkpointer=saver, exclude=monitor.TRIAGE_EXCLUDE)}
+
     log = logging.getLogger("aiops.server")
     # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
     logging.getLogger("langchain_google_genai._function_utils").setLevel(logging.ERROR)
@@ -2440,7 +2465,7 @@ data:
         await asyncio.sleep(20)  # let the pod settle before the first sweep
         while True:
             try:
-                await asyncio.to_thread(monitor.sweep, state["graph"], state["pool"])
+                await asyncio.to_thread(monitor.sweep, state["triage_graph"], state["pool"])
             except Exception:  # noqa: BLE001 - logged in sweep; keep the loop alive
                 pass
             await asyncio.sleep(monitor.SWEEP_SECONDS)
@@ -2456,7 +2481,7 @@ data:
             delay = min(delay * 2, 900)
             try:
                 if await asyncio.to_thread(agent_graph.reload_tools):
-                    state["graph"] = build_graph(checkpointer=state["saver"])
+                    state.update(_build_graphs(state["saver"]))
                     log.info("tools reloaded: %d tools (still missing: %s)", len(agent_graph.ACTIVE_TOOLS),
                              toolsets.missing_mcp() or "none")
             except Exception:  # noqa: BLE001 - keep retrying
@@ -2468,7 +2493,7 @@ data:
         while True:
             await asyncio.sleep(monitor.EXECUTOR_SECONDS)
             try:
-                await asyncio.to_thread(monitor.execute_due, state["graph"])
+                await asyncio.to_thread(monitor.execute_due, state["triage_graph"])
             except Exception:  # noqa: BLE001
                 log.exception("auto-remediation executor failed")
 
@@ -2480,7 +2505,7 @@ data:
         saver = PostgresSaver(pool)
         saver.setup()  # creates checkpoint tables on first start (idempotent)
         store.configure(pool)  # incident/audit tables (idempotent)
-        state.update(pool=pool, saver=saver, graph=build_graph(checkpointer=saver))
+        state.update(pool=pool, saver=saver, **_build_graphs(saver))
         tasks = [asyncio.create_task(_monitor_loop()), asyncio.create_task(_executor_loop())] if MONITOR else []
         if toolsets.missing_mcp():
             log.warning("MCP toolsets without tools at startup: %s - retrying in the background", toolsets.missing_mcp())
@@ -2652,7 +2677,7 @@ data:
     @app.post("/api/sweep")
     def api_sweep():
         _authz()
-        stats = monitor.sweep(state["graph"], state["pool"])
+        stats = monitor.sweep(state["triage_graph"], state["pool"])
         if stats is None:
             raise HTTPException(409, "a sweep is already running")
         return stats
@@ -2668,7 +2693,7 @@ data:
         who = body.by.strip()[:80] or "unknown"
         if inc.get("auto_execute_at") and not body.approve:
             who = f"{who} (veto)"
-        return monitor.execute(state["graph"], inc, body.approve, by=who)
+        return monitor.execute(state["triage_graph"], inc, body.approve, by=who)
 
 
     @app.post("/api/incidents/{incident_id}/retriage")
@@ -2677,7 +2702,7 @@ data:
         inc = store.get(incident_id)
         if not inc or inc["resolved_at"] or inc["status"] in ("awaiting_approval", "auto_pending", "executing", "verifying"):
             raise HTTPException(409, "incident cannot be re-triaged in its current state")
-        monitor.triage(state["graph"], incident_id)
+        monitor.triage(state["triage_graph"], incident_id)
         return store.get(incident_id)
   store.py: |
     """Postgres-backed incident store and audit log for the AI-ops pilot.
@@ -2963,10 +2988,9 @@ data:
             tools += m.ALL_TOOLS
             writes += m.WRITE_TOOLS
             previews.update(getattr(m, "PREVIEWS", {}))
-        # Fewer, non-overlapping tools = more reliable tool choice: once Rancher MCP is live its
-        # inspectPod / listKubernetesResources cover these downstream read tools.
-        if any(t.name == "mcp_inspectPod" for t in tools):
-            tools = [t for t in tools if t.name not in OVERLAPPED_BY_MCP]
+        # The native downstream_* read tools stay even when Rancher MCP is live: its inspectPod /
+        # listKubernetesResources return nothing for the restricted aiops-responder identity, and hiding
+        # the native ones left triage without pod logs.
         return tools, writes, previews
 
 
@@ -2979,7 +3003,6 @@ data:
 
 
     MCP_TOOLSETS = {"rancher_mcp": "mcp_tools", "appco": "appco_tools"}
-    OVERLAPPED_BY_MCP = {"downstream_list_pods", "downstream_get_warning_events", "downstream_get_pod_logs"}
 
 
     # PREVIEWS: write tool -> dry-run function whose output is attached to the approval request

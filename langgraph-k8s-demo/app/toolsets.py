@@ -36,10 +36,9 @@ def load(names=None, refresh=False):
         tools += m.ALL_TOOLS
         writes += m.WRITE_TOOLS
         previews.update(getattr(m, "PREVIEWS", {}))
-    # Fewer, non-overlapping tools = more reliable tool choice: once Rancher MCP is live its
-    # inspectPod / listKubernetesResources cover these downstream read tools.
-    if any(t.name == "mcp_inspectPod" for t in tools):
-        tools = [t for t in tools if t.name not in OVERLAPPED_BY_MCP]
+    # The native downstream_* read tools stay even when Rancher MCP is live: its inspectPod /
+    # listKubernetesResources return nothing for the restricted aiops-responder identity, and hiding
+    # the native ones left triage without pod logs.
     return tools, writes, previews
 
 
@@ -52,7 +51,6 @@ def missing_mcp():
 
 
 MCP_TOOLSETS = {"rancher_mcp": "mcp_tools", "appco": "appco_tools"}
-OVERLAPPED_BY_MCP = {"downstream_list_pods", "downstream_get_warning_events", "downstream_get_pod_logs"}
 
 
 # PREVIEWS: write tool -> dry-run function whose output is attached to the approval request

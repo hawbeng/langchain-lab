@@ -65,8 +65,10 @@ def default_model():
     return init_chat_model(os.environ.get("MODEL", "google_genai:gemini-2.5-flash"), temperature=0)
 
 
-def build_graph(checkpointer=None, model=None):
-    llm = (model or default_model()).bind_tools(ACTIVE_TOOLS)
+def build_graph(checkpointer=None, model=None, exclude=()):
+    """exclude: tool names NOT offered to the model (every tool definition is re-sent on every model call).
+    Excluded tools still execute if a checkpointed thread already asked for them."""
+    llm = (model or default_model()).bind_tools([t for t in ACTIVE_TOOLS if t.name not in exclude])
 
     def agent(state: MessagesState):
         return {"messages": [llm.invoke([SystemMessage(f"{SYSTEM} {SYSTEM_EXTRA}".strip()), *state["messages"]])]}

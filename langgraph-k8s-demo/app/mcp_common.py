@@ -13,7 +13,9 @@ import logging
 from langchain_core.tools import StructuredTool
 
 log = logging.getLogger("aiops.mcp")
-MAX_CHARS = 6000
+MAX_CHARS = 3000  # per MCP result: the whole history is re-sent on every model call
+EMPTY = ("ERROR: the MCP server returned no data (it reports permission and TLS failures this way). "
+         "Do not retry it; use the Rancher or downstream_* tools instead.")
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp")
 
 
@@ -64,6 +66,8 @@ def text(out):
         out = json.dumps(_prune(data), separators=(",", ":"), default=str)
     except ValueError:
         pass
+    if out.strip() in ("", '""', "null", "[]", "{}"):
+        return EMPTY
     return out if len(out) <= MAX_CHARS else out[:MAX_CHARS] + f"\n... truncated ({len(out)} chars)"
 
 
