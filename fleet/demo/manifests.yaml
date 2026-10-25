@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 944c49317fefa974
+        aiops/checksum: 546ca5f2a142d0a1
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -2800,7 +2800,7 @@ metadata:
   annotations:
     aiops/source: fleet/render.yaml
 data:
-  MODEL: google_genai:gemini-3.8-flash
+  MODEL: google_genai:gemini-3.1-flash-lite
   TOOLSETS: k8s
   LANGSMITH_TRACING: 'true'
   LANGSMITH_PROJECT: k8s-agent-demo

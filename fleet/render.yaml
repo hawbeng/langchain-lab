@@ -14,7 +14,7 @@ bundles:
       - k8s/40-networkpolicy.yaml
       - k8s/30-agent.yaml
     config:
-      MODEL: google_genai:gemini-3.8-flash
+      MODEL: google_genai:gemini-3.1-flash-lite  # ~3.4x cheaper than 3.8-flash (7x from 2027); passed the triage test
       # downstream + rancher_mcp stay empty until Secret agent-secrets has RANCHER_TOKEN (aiops-responder user)
       TOOLSETS: rancher,downstream,rancher_mcp,appco
       AIOPS_MONITOR: "1"
@@ -50,7 +50,7 @@ bundles:
       - k8s/30-agent.yaml
     exclude: [Deployment/demo/payments-api]   # lives in demo-faults
     config:
-      MODEL: google_genai:gemini-3.8-flash
+      MODEL: google_genai:gemini-3.1-flash-lite  # ~3.4x cheaper than 3.8-flash (7x from 2027); passed the triage test
       TOOLSETS: k8s
       LANGSMITH_TRACING: "true"
       LANGSMITH_PROJECT: k8s-agent-demo

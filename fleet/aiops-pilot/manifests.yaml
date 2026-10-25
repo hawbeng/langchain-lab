@@ -508,7 +508,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 6d5b21f9b39dfdf7
+        aiops/checksum: 361c0935986ae649
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -3048,7 +3048,7 @@ metadata:
   annotations:
     aiops/source: fleet/render.yaml
 data:
-  MODEL: google_genai:gemini-3.8-flash
+  MODEL: google_genai:gemini-3.1-flash-lite
   TOOLSETS: rancher,downstream,rancher_mcp,appco
   AIOPS_MONITOR: '1'
   AIOPS_MODE: propose
