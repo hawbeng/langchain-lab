@@ -260,7 +260,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 29376f998614a8e6
+        aiops/checksum: 944c49317fefa974
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -1455,6 +1455,16 @@ data:
     # requests in chat). Their definitions alone were ~30% of every triage model call.
     TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
                                 "mcp_createProject", "mcp_scaleClusterNodePool", "mcp_createKubernetesResource"})
+    # Rancher MCP tools are not offered to triage either: their generic schemas were 63% of every triage model call,
+    # and for the restricted aiops-responder identity they mostly return nothing. The native Rancher/downstream_*
+    # tools cover triage. Re-enable specific ones (e.g. "mcp_analyzeCluster") once they work for that identity.
+    TRIAGE_MCP_TOOLS = frozenset(s.strip() for s in os.environ.get("AIOPS_TRIAGE_MCP_TOOLS", "").split(",") if s.strip())
+
+
+    def triage_exclude(tool_names):
+        """Names of the tools the triage graph must not offer, given every tool the agent has."""
+        return TRIAGE_EXCLUDE | {n for n in tool_names if n.startswith("mcp_") and n not in TRIAGE_MCP_TOOLS}
+
 
     TRIAGE_PROMPT = """AUTOMATED INCIDENT #{id} [{severity}] {kind}
     Cluster: {cluster}
@@ -1464,11 +1474,10 @@ data:
     RUNBOOK for {kind}: {runbook}
 
     You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
-    workloads inside a cluster prefer the Rancher MCP tools (mcp_inspectPod, mcp_getDeployment,
-    mcp_analyzeFleetResources, mcp_analyzeCluster, mcp_getNodeMetrics) when available, else the
-    downstream_* tools; for Rancher/Fleet state use the Rancher tools and mcp_listGitRepos/mcp_getBundle;
-    for cluster/machine problems use mcp_analyzeCluster / mcp_analyzeClusterMachines; for image or chart
-    questions consult SUSE Application Collection (appco_*) and prefer its supported images/charts).
+    workloads inside a cluster use the downstream_* tools - read the failing pod's logs; for Rancher, Fleet
+    and cluster state use the Rancher tools (get_cluster_details, get_fleet_status, rancher_system_health,
+    search_rancher_logs); for image or chart questions consult SUSE Application Collection (appco_*) and
+    prefer its supported images/charts). Only call tools you have been given.
     Never create clusters or projects during triage - provisioning is only for explicit human requests.
     Then reply with exactly these sections:
     ROOT CAUSE: one or two sentences, citing tool output.
@@ -2134,12 +2143,12 @@ data:
             "Check rancher_system_health and search_rancher_logs. For a stuck restartable controller propose "
             "restart_rancher_component [MEDIUM: needs approval]; otherwise recommend manual steps."),
         "workload_unhealthy": (
-            "Read the failing pod's logs and events first (mcp_inspectPod, or downstream_get_pod_logs). Only for a "
+            "Read the failing pod's logs and events first (downstream_get_pod_logs, downstream_get_warning_events). Only for a "
             "TRANSIENT failure (lost dependency now back, OOM after a spike, stuck rollout) propose "
             "downstream_rollout_restart for the owning Deployment [LOW: runs after the veto window]. For "
             "configuration errors (missing env var/Secret, bad image, bad command) do NOT restart: recommend the "
-            "fix, or propose mcp_patchKubernetesResource with the exact JSON patch only if you know the correct "
-            "value [MEDIUM: needs approval]. Never create Secrets or credentials."),
+            "fix for a human to apply (or, if you have mcp_patchKubernetesResource and know the correct value, "
+            "propose it with the exact JSON patch [MEDIUM: needs approval]). Never create Secrets or credentials."),
         "cluster_unhealthy": (
             "No automatic remediation: Rancher cannot act on a disconnected cluster. Give concrete recovery steps "
             "(host/VM reachability, rke2/k3s service, cattle-cluster-agent logs, network path to Rancher)."),
@@ -2199,9 +2208,10 @@ data:
 
 
     def _build_graphs(saver):
-        """chat: every tool; triage (monitor, incident decisions, re-triage): without provisioning tools."""
+        """chat: every tool; triage (monitor, incident decisions, re-triage): no provisioning or Rancher MCP tools."""
         return {"graph": build_graph(checkpointer=saver),
-                "triage_graph": build_graph(checkpointer=saver, exclude=monitor.TRIAGE_EXCLUDE)}
+                "triage_graph": build_graph(checkpointer=saver,
+                                            exclude=monitor.triage_exclude(t.name for t in agent_graph.ACTIVE_TOOLS))}
 
     log = logging.getLogger("aiops.server")
     # Gemini's schema converter warns once per MCP tool about JSON-schema keys it ignores; not actionable.
