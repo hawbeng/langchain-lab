@@ -12,7 +12,10 @@ RUNBOOKS = {
         "If the GitRepo is Stalled or its last clone/poll failed for a transient reason (network timeout, "
         "temporary Git outage), call fleet_force_redeploy for that GitRepo [LOW risk: runs automatically after "
         "the veto window]. If the cause is wrong credentials, a missing branch/path or a bad repo URL, do NOT "
-        "redeploy - describe the manual fix."),
+        "redeploy - describe the manual fix. DNS errors ('server misbehaving', 'no such host' from the cluster "
+        "DNS service), or several GitRepos failing with network errors at once, point at the cluster's DNS or "
+        "uplink, not at Fleet: say so and recommend checking CoreDNS in kube-system, the nodes' upstream "
+        "resolvers and the route to the Git host; a redeploy only retries."),
     "bundle_not_ready": (
         "Find which resource keeps the bundle NotReady (get_fleet_status, then inspect that workload). If the "
         "workload fails transiently, propose the matching restart; if the Git content is wrong (bad image, bad "

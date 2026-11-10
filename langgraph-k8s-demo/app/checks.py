@@ -6,12 +6,20 @@ finding disappears. The LLM is only used afterwards, to triage NEW incidents.
 """
 import datetime as dt
 import logging
+import os
+import re
 
 from app import downstream_tools as ds
 from app.rancher_tools import FLEET, MGMT, SYSTEM_NAMESPACES, _clients, _cond, _fleet_last_seen, _list, _name, _stale
 
 log = logging.getLogger("aiops.checks")
 RESTART_WINDOW = dt.timedelta(minutes=15)
+# A GitRepo stalled by a network/DNS error usually recovers on Fleet's next poll: only report it once the
+# stall is older than this (auth, branch, path and other errors are reported immediately).
+GIT_NETWORK_GRACE = dt.timedelta(minutes=int(os.environ.get("AIOPS_GIT_NETWORK_GRACE_MINUTES", "15")))
+NETWORK_ERROR = re.compile(r"context deadline exceeded|i/o timeout|server misbehaving|no such host|"
+                           r"connection (reset|refused|timed out)|TLS handshake timeout|unexpected packet|"
+                           r"read tcp|dial tcp|EOF", re.I)
 EXPECTED_UNHEALTHY = ds.EXPECTED_UNHEALTHY
 
 
@@ -58,6 +66,8 @@ def rancher_findings():
                 and (b["metadata"].get("labels") or {}).get("fleet.cattle.io/repo-name") == g["metadata"]["name"]
                 and not _expected_unhealthy(b) for b in unready):
             not_ready = []  # only expected-unhealthy bundles are behind this GitRepo's NotReady
+        if stalled and all(_young_network_error(x) for x in stalled):
+            continue  # transient network stall: Fleet retries on its own; report it if it persists
         bad = stalled + not_ready
         if bad:
             ref = f"{g['metadata']['namespace']}/{g['metadata']['name']}"
@@ -72,6 +82,17 @@ def rancher_findings():
                       f"Fleet bundle {ref} ready on {rc} clusters", bundle=ref, ready=rc))
     out += _system_pod_findings()
     return out, connected
+
+
+def _young_network_error(cond, now=None):
+    """True for a condition caused by a network/DNS error that started less than GIT_NETWORK_GRACE ago."""
+    if not NETWORK_ERROR.search(cond.get("message") or ""):
+        return False
+    since = cond.get("lastTransitionTime") or cond.get("lastUpdateTime")
+    if not since:
+        return False
+    started = dt.datetime.fromisoformat(since.replace("Z", "+00:00"))
+    return (now or dt.datetime.now(dt.timezone.utc)) - started < GIT_NETWORK_GRACE
 
 
 def _bundle_unready(b):

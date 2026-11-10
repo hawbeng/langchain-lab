@@ -63,3 +63,13 @@ def test_old_or_remediated_incident_is_not_reopened(db, monkeypatch):
     db.reconcile([])
     monkeypatch.setattr(store, "FLAP_HOURS", 0)  # damping off: always a new incident
     assert db.reconcile([_finding()])[0]
+
+
+def test_recurrences_counts_earlier_incidents_of_the_same_problem(db, monkeypatch):
+    monkeypatch.setattr(store, "FLAP_HOURS", 0)  # every return is a new incident
+    ids = []
+    for _ in range(3):
+        ids.append(db.reconcile([_finding()])[0][0])
+        db.reconcile([])
+    assert db.recurrences(_finding()["fingerprint"], 7, exclude_id=ids[-1]) == 2
+    assert db.recurrences("other", 7) == 0

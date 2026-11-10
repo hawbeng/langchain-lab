@@ -32,6 +32,10 @@ SWEEP_SECONDS = int(os.environ.get("AIOPS_SWEEP_SECONDS", "300"))
 EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
 MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
 VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
+# A problem that keeps coming back is not fixed by repeating the same action: from this many earlier
+# occurrences in RECUR_DAYS, even a LOW-risk action waits for a human instead of running after the veto window.
+RECUR_LIMIT = int(os.environ.get("AIOPS_RECUR_LIMIT", "3"))
+RECUR_DAYS = 7
 # Tools never offered to automated triage (the prompt forbids them anyway; provisioning is for explicit human
 # requests in chat). Their definitions alone were ~30% of every triage model call.
 TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
@@ -53,7 +57,7 @@ Detected: {title}
 Detector evidence (JSON): {evidence}
 
 RUNBOOK for {kind}: {runbook}
-
+{history}
 You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
 workloads inside a cluster use the downstream_* tools - read the failing pod's logs; for Rancher, Fleet
 and cluster state use the Rancher tools (get_cluster_details, get_fleet_status, rancher_system_health,
@@ -82,10 +86,14 @@ def triage(graph, incident_id):
     thread = f"incident-{inc['id']}"
     store.set_status(inc["id"], "triaging", thread_id=thread)
     cfg = config(thread, inc)
+    recurred = store.recurrences(inc["fingerprint"], RECUR_DAYS, exclude_id=inc["id"])
+    history = (f"HISTORY: this exact problem was opened {recurred} other time(s) in the last {RECUR_DAYS} days. "
+               "A recurring problem has an underlying cause (e.g. DNS, network, capacity): name it in ROOT CAUSE "
+               "and recommend fixing that.\n" if recurred else "")
     prompt = TRIAGE_PROMPT.format(id=inc["id"], severity=inc["severity"], kind=inc["kind"],
                                   cluster=inc["cluster"] or "-", title=inc["title"],
                                   evidence=json.dumps(inc["evidence"], default=str)[:3000],
-                                  runbook=runbooks.guidance(inc["kind"]))
+                                  runbook=runbooks.guidance(inc["kind"]), history=history)
     try:
         result = graph.invoke({"messages": [HumanMessage(prompt)]}, cfg)
     except Exception as e:  # noqa: BLE001 - keep the incident, surface the failure
@@ -109,7 +117,12 @@ def triage(graph, incident_id):
             f"PROPOSED: {proposed}",
             f"(The agent gave no written root cause; check the evidence and the LangSmith trace "
             f"incident-{inc['id']} before approving.)"])
-    if policy.auto_approvable(acts):
+    auto = policy.auto_approvable(acts)
+    if auto and recurred >= RECUR_LIMIT:
+        auto = False
+        summary += (f"\n\nNOT AUTO-APPROVED: this problem recurred {recurred} times in {RECUR_DAYS} days - repeating "
+                    "the same fix is not solving it. Approve only as a stop-gap; fix the underlying cause.")
+    if auto:
         at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=policy.VETO_MINUTES)
         store.set_status(inc["id"], "auto_pending", summary=summary, proposed_action=proposal, risk=risk,
                          auto_execute_at=at)
