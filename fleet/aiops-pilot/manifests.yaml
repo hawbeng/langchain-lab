@@ -508,7 +508,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: 361c0935986ae649
+        aiops/checksum: a4566b2c36acaf65
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -818,12 +818,20 @@ data:
     """
     import datetime as dt
     import logging
+    import os
+    import re
 
     from app import downstream_tools as ds
     from app.rancher_tools import FLEET, MGMT, SYSTEM_NAMESPACES, _clients, _cond, _fleet_last_seen, _list, _name, _stale
 
     log = logging.getLogger("aiops.checks")
     RESTART_WINDOW = dt.timedelta(minutes=15)
+    # A GitRepo stalled by a network/DNS error usually recovers on Fleet's next poll: only report it once the
+    # stall is older than this (auth, branch, path and other errors are reported immediately).
+    GIT_NETWORK_GRACE = dt.timedelta(minutes=int(os.environ.get("AIOPS_GIT_NETWORK_GRACE_MINUTES", "15")))
+    NETWORK_ERROR = re.compile(r"context deadline exceeded|i/o timeout|server misbehaving|no such host|"
+                               r"connection (reset|refused|timed out)|TLS handshake timeout|unexpected packet|"
+                               r"read tcp|dial tcp|EOF", re.I)
     EXPECTED_UNHEALTHY = ds.EXPECTED_UNHEALTHY
 
 
@@ -870,6 +878,8 @@ data:
                     and (b["metadata"].get("labels") or {}).get("fleet.cattle.io/repo-name") == g["metadata"]["name"]
                     and not _expected_unhealthy(b) for b in unready):
                 not_ready = []  # only expected-unhealthy bundles are behind this GitRepo's NotReady
+            if stalled and all(_young_network_error(x) for x in stalled):
+                continue  # transient network stall: Fleet retries on its own; report it if it persists
             bad = stalled + not_ready
             if bad:
                 ref = f"{g['metadata']['namespace']}/{g['metadata']['name']}"
@@ -884,6 +894,17 @@ data:
                           f"Fleet bundle {ref} ready on {rc} clusters", bundle=ref, ready=rc))
         out += _system_pod_findings()
         return out, connected
+
+
+    def _young_network_error(cond, now=None):
+        """True for a condition caused by a network/DNS error that started less than GIT_NETWORK_GRACE ago."""
+        if not NETWORK_ERROR.search(cond.get("message") or ""):
+            return False
+        since = cond.get("lastTransitionTime") or cond.get("lastUpdateTime")
+        if not since:
+            return False
+        started = dt.datetime.fromisoformat(since.replace("Z", "+00:00"))
+        return (now or dt.datetime.now(dt.timezone.utc)) - started < GIT_NETWORK_GRACE
 
 
     def _bundle_unready(b):
@@ -1699,6 +1720,10 @@ data:
     EXECUTOR_SECONDS = int(os.environ.get("AIOPS_EXECUTOR_SECONDS", "30"))
     MAX_TRIAGE = int(os.environ.get("AIOPS_MAX_TRIAGE_PER_SWEEP", "3"))
     VERIFY_SWEEPS = int(os.environ.get("AIOPS_VERIFY_SWEEPS", "3"))
+    # A problem that keeps coming back is not fixed by repeating the same action: from this many earlier
+    # occurrences in RECUR_DAYS, even a LOW-risk action waits for a human instead of running after the veto window.
+    RECUR_LIMIT = int(os.environ.get("AIOPS_RECUR_LIMIT", "3"))
+    RECUR_DAYS = 7
     # Tools never offered to automated triage (the prompt forbids them anyway; provisioning is for explicit human
     # requests in chat). Their definitions alone were ~30% of every triage model call.
     TRIAGE_EXCLUDE = frozenset({"mcp_createK3kCluster", "mcp_createCustomCluster", "mcp_createImportedCluster",
@@ -1720,7 +1745,7 @@ data:
     Detector evidence (JSON): {evidence}
 
     RUNBOOK for {kind}: {runbook}
-
+    {history}
     You are the on-call AI-ops agent. Investigate with your tools (start from the evidence above; for
     workloads inside a cluster use the downstream_* tools - read the failing pod's logs; for Rancher, Fleet
     and cluster state use the Rancher tools (get_cluster_details, get_fleet_status, rancher_system_health,
@@ -1749,10 +1774,14 @@ data:
         thread = f"incident-{inc['id']}"
         store.set_status(inc["id"], "triaging", thread_id=thread)
         cfg = config(thread, inc)
+        recurred = store.recurrences(inc["fingerprint"], RECUR_DAYS, exclude_id=inc["id"])
+        history = (f"HISTORY: this exact problem was opened {recurred} other time(s) in the last {RECUR_DAYS} days. "
+                   "A recurring problem has an underlying cause (e.g. DNS, network, capacity): name it in ROOT CAUSE "
+                   "and recommend fixing that.\n" if recurred else "")
         prompt = TRIAGE_PROMPT.format(id=inc["id"], severity=inc["severity"], kind=inc["kind"],
                                       cluster=inc["cluster"] or "-", title=inc["title"],
                                       evidence=json.dumps(inc["evidence"], default=str)[:3000],
-                                      runbook=runbooks.guidance(inc["kind"]))
+                                      runbook=runbooks.guidance(inc["kind"]), history=history)
         try:
             result = graph.invoke({"messages": [HumanMessage(prompt)]}, cfg)
         except Exception as e:  # noqa: BLE001 - keep the incident, surface the failure
@@ -1776,7 +1805,12 @@ data:
                 f"PROPOSED: {proposed}",
                 f"(The agent gave no written root cause; check the evidence and the LangSmith trace "
                 f"incident-{inc['id']} before approving.)"])
-        if policy.auto_approvable(acts):
+        auto = policy.auto_approvable(acts)
+        if auto and recurred >= RECUR_LIMIT:
+            auto = False
+            summary += (f"\n\nNOT AUTO-APPROVED: this problem recurred {recurred} times in {RECUR_DAYS} days - repeating "
+                        "the same fix is not solving it. Approve only as a stop-gap; fix the underlying cause.")
+        if auto:
             at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=policy.VETO_MINUTES)
             store.set_status(inc["id"], "auto_pending", summary=summary, proposed_action=proposal, risk=risk,
                              auto_execute_at=at)
@@ -2378,7 +2412,10 @@ data:
             "If the GitRepo is Stalled or its last clone/poll failed for a transient reason (network timeout, "
             "temporary Git outage), call fleet_force_redeploy for that GitRepo [LOW risk: runs automatically after "
             "the veto window]. If the cause is wrong credentials, a missing branch/path or a bad repo URL, do NOT "
-            "redeploy - describe the manual fix."),
+            "redeploy - describe the manual fix. DNS errors ('server misbehaving', 'no such host' from the cluster "
+            "DNS service), or several GitRepos failing with network errors at once, point at the cluster's DNS or "
+            "uplink, not at Fleet: say so and recommend checking CoreDNS in kube-system, the nodes' upstream "
+            "resolvers and the route to the Git host; a redeploy only retries."),
         "bundle_not_ready": (
             "Find which resource keeps the bundle NotReady (get_fleet_status, then inspect that workload). If the "
             "workload fails transiently, propose the matching restart; if the Git content is wrong (bad image, bad "
@@ -2854,6 +2891,13 @@ data:
                  (f["title"], json.dumps(f["evidence"], default=str), f["severity"], f["fingerprint"],
                   FLAP_HOURS * 3600), one=True)
         return row and row["id"]
+
+
+    def recurrences(fingerprint, days=7, exclude_id=None):
+        """Earlier incidents with the same fingerprint opened in the last `days` days."""
+        return _q("""SELECT count(*) AS n FROM aiops_incidents WHERE fingerprint=%s AND id <> %s
+                     AND first_seen > now() - make_interval(days => %s)""",
+                  (fingerprint, exclude_id or 0, days), one=True)["n"]
 
 
     def claim(incident_id, from_statuses):

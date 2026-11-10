@@ -17,6 +17,10 @@ from app import actions, monitor, notify, policy
 class FakeStore:
     def __init__(self):
         self.rows, self.audit = {}, []
+        self.recurred = 0
+
+    def recurrences(self, fingerprint, days=7, exclude_id=None):
+        return self.recurred
 
     def enabled(self):
         return False  # policy: no DB-backed cooldown/budget in unit tests
@@ -26,7 +30,7 @@ class FakeStore:
         self.rows[iid] = {"id": iid, "kind": "workload_unhealthy", "severity": "warning", "cluster": "harvester-01",
                           "title": "Deployment/web crash-looping", "evidence": {}, "status": "open", "summary": None,
                           "thread_id": None, "proposed_action": None, "risk": None, "auto_execute_at": None,
-                          "auto_executed": False, "resolved_at": None, **kw}
+                          "auto_executed": False, "resolved_at": None, "fingerprint": "workload_unhealthy:c-1:demo/web", **kw}
         return iid
 
     def get(self, iid):
@@ -226,3 +230,14 @@ def test_proposal_without_written_analysis_gets_a_fallback_summary(env, monkeypa
     monitor.triage(graph, iid)
     summary = fs.get(iid)["summary"]
     assert "DETECTED: Deployment/web crash-looping" in summary and "PROPOSED: restart_deployment" in summary
+
+
+def test_recurring_problem_is_not_auto_approved(env):
+    # aif-partner-blueprints was auto-redeployed 8 times in two weeks for the same DNS/network fault
+    fs, graph, sent = env
+    fs.recurred = 3
+    iid = fs.add()
+    monitor.triage(graph, iid)
+    inc = fs.get(iid)
+    assert inc["status"] == "awaiting_approval" and inc["risk"] == "low" and inc["auto_execute_at"] is None
+    assert "NOT AUTO-APPROVED" in inc["summary"] and sent == [("approval_required", iid)]

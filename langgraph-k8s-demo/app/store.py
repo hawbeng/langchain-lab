@@ -139,6 +139,13 @@ def _reopen_flapping(f):
     return row and row["id"]
 
 
+def recurrences(fingerprint, days=7, exclude_id=None):
+    """Earlier incidents with the same fingerprint opened in the last `days` days."""
+    return _q("""SELECT count(*) AS n FROM aiops_incidents WHERE fingerprint=%s AND id <> %s
+                 AND first_seen > now() - make_interval(days => %s)""",
+              (fingerprint, exclude_id or 0, days), one=True)["n"]
+
+
 def claim(incident_id, from_statuses):
     """Atomically move an incident to 'executing' if it is still in one of from_statuses (human approve vs.
     veto-timer races, several replicas). Returns the row, or None if someone else got there first."""
