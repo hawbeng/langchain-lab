@@ -508,7 +508,7 @@ spec:
       labels:
         app: cluster-ops-agent
       annotations:
-        aiops/checksum: a4566b2c36acaf65
+        aiops/checksum: ad816395eed05441
     spec:
       serviceAccountName: cluster-ops-agent
       securityContext:
@@ -3071,17 +3071,17 @@ metadata:
     aiops/source: langgraph-k8s-demo/requirements.txt
 data:
   requirements.txt: |
-    langgraph>=1.2.12,<2
-    langchain>=1.4.2,<2
-    langchain-openai>=1.6.6
-    langchain-anthropic>=1.7.4
-    langchain-google-genai>=4.4.0
-    langgraph-checkpoint-postgres>=3.1.2
-    psycopg[binary,pool]>=3.3.6
-    kubernetes>=36.0.3
-    fastapi>=0.141.1
-    uvicorn[standard]>=0.54.0
-    langsmith>=0.14.1
+    langgraph>=1.2.24,<2
+    langchain>=1.5.2,<2
+    langchain-openai>=1.8.5
+    langchain-anthropic>=1.7.13
+    langchain-google-genai>=4.5.3
+    langgraph-checkpoint-postgres>=3.2.1
+    psycopg[binary,pool]>=3.3.9
+    kubernetes>=37.0.3
+    fastapi>=0.165.0
+    uvicorn[standard]>=0.55.0
+    langsmith>=0.16.3
     langchain-mcp-adapters>=0.3.2
 ---
 apiVersion: v1
